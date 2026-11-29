@@ -7,10 +7,16 @@
 //  one function in BRWallet.c, under the wallet lock (BRWalletSendGate, BRWalletSendGateForTx).
 //
 //  THE COUNT. A transaction with no height has 0 confirmations. One with a height has mark - height + 1, where
-//  the MARK is the highest tip this wallet has verified since a height was last taken away from any of its
-//  transactions (BRWalletVerifiedMark). The mark, not the current tip: a rescan moves the tip back to a
-//  checkpoint and keeps every transaction's height, and a height the wallet proved is still proven while the tip
-//  climbs back. A mark below the height counts 0: heights are unsigned and the subtraction would wrap.
+//  the MARK is the highest tip this wallet has verified on the chain it follows now (BRWalletVerifiedMark). It
+//  rises with each verified tip and each height the wallet proves. It is LOWERED whenever blocks above a height
+//  are given up: by a reorg, to the join height (BRWalletSetTxUnconfirmedAfter), and by the peer manager, to the
+//  height it stands on, when it moves its tip back for a rescan, starts on a wallet object that already has a
+//  mark, or adopts a fork whose join point it no longer holds (BRWalletLowerVerifiedMark). So a tip the wallet
+//  once stood on, on a branch it has since left, never counts towards a confirmation. The price: after a rescan
+//  a send confirmed above the new tip counts 0 until the HEADERS have climbed back past it (the mark follows the
+//  header tip; it does not wait for the filter scan). A mark below the height counts 0: heights are unsigned and
+//  the subtraction would wrap. A height a server reported (BRWalletUpdateTransactionsUnproven) counts 0 until
+//  the wallet proves it.
 //
 //  WHAT CLOSES THE GATE. A transaction in the wallet's list that is valid, spends at least one of this wallet's
 //  coins and has fewer than BR_SEND_GATE_CONFIRMATIONS confirmations. It is read from the wallet's own
@@ -75,6 +81,7 @@ static inline uint32_t BRSendGateConfirmations(uint32_t txHeight, uint32_t mark)
 {
     if (txHeight == TX_UNCONFIRMED) return 0;
 #ifndef SEND_GATE_RED_NO_GUARD
+    if (txHeight > TX_UNCONFIRMED) return 0;                 // not a height
     if (mark < txHeight) return 0;                           // unsigned: the subtraction below would wrap
     if (mark - txHeight == UINT32_MAX) return UINT32_MAX;    // and so would the + 1
 #endif

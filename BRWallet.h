@@ -489,7 +489,11 @@ int BRWalletSendGateSignerAllows(BRWallet *wallet, const BRTransaction *tx);
 // G3, for the publish: 1 when tx may be handed to the network. Always 1 while the gate is not enforced.
 // Otherwise 0 for a transaction that spends a wallet coin and that the wallet does not hold as valid, and 0 for
 // any transaction the wallet does not hold while the history is not complete.
-int BRWalletSendGatePublishAllows(BRWallet *wallet, const BRTransaction *tx);
+// *isWalletsObject (may be NULL) is set, in the same hold of the wallet lock, to 1 when tx is the very object the
+// wallet holds for its hash and 0 otherwise. A caller that refuses tx decides from it whether tx is its own to
+// release, and must not read tx again once it has dropped the lock that kept the wallet's record alive: the
+// wallet may free its own record at any moment after.
+int BRWalletSendGatePublishAllows(BRWallet *wallet, const BRTransaction *tx, int *isWalletsObject);
 
 // "History complete": the wallet's scan of the chain has reached the tip once since its transactions were last
 // cleared (a restore, a rebuild from chain, the crash-loop breaker). Off in a new wallet object.
@@ -504,15 +508,25 @@ int BRWalletHistoryComplete(BRWallet *wallet);
 // 1 once the platform has stated the history on this wallet object (the gate is enforced from then on).
 int BRWalletSendGateEnforced(BRWallet *wallet);
 
-// The verified mark confirmations are counted against: the highest tip this wallet has verified since a height
-// was last taken away from any of its transactions. BRWalletSetBlockHeight and a proven height
-// (BRWalletUpdateTransactions) raise it and never lower it; BRWalletSetTxUnconfirmedAfter (a reorg) sets it to
-// the join height. At creation it is the highest height among the loaded transactions.
+// The verified mark confirmations are counted against: the highest tip this wallet has verified on the chain it
+// follows now. BRWalletSetBlockHeight and a proven height (BRWalletUpdateTransactions) raise it and never lower
+// it; a value that is not a height (at or above TX_UNCONFIRMED) is ignored. BRWalletSetTxUnconfirmedAfter (a
+// reorg) sets it to the join height, and BRWalletLowerVerifiedMark lowers it. At creation it is the highest
+// height among the loaded transactions.
 uint32_t BRWalletVerifiedMark(BRWallet *wallet);
 
+// Lowers the mark to height when it is above it; never raises it. FOR THE PEER MANAGER: called wherever it gives
+// up blocks above a height without going through BRWalletSetTxUnconfirmedAfter -- a rescan, a manager started on
+// a wallet object that already has a mark, a fork adopted without its join point -- so that a tip on a branch
+// the wallet has left does not count towards a confirmation. Lowering can only close the send gate. Safe to call
+// with the peer manager's lock held (manager -> wallet order).
+void BRWalletLowerVerifiedMark(BRWallet *wallet, uint32_t height);
+
 // Raises the mark to one the platform saved beside its transaction checkpoint (never lowers it; a value that is
-// not a height is ignored). Without it, a restart in the middle of a rescan would count the newest send against
-// the highest loaded height only. FOR THE PLATFORM ONLY, at load: nothing in the core calls it.
+// not a height is ignored). FOR THE PLATFORM ONLY, at load, BEFORE a peer manager is created on the wallet:
+// nothing in the core calls it. A peer manager created on the wallet lowers the mark to the block it starts
+// from, so a seeded mark above that block does not survive: the count then follows the headers as they arrive.
+// The value must come from this wallet's own earlier sync and from nowhere else.
 void BRWalletSeedVerifiedMark(BRWallet *wallet, uint32_t mark);
 
 // returns the amount received by the wallet from the transaction (total outputs to change and/or receive addresses)

@@ -50,6 +50,11 @@ struct BRWalletStruct {
     uint32_t verifiedMark;
     int historyComplete;
     int sendGateEnforced;
+    // Hashes of transactions whose present height was written by BRWalletUpdateTransactionsUnproven (a server
+    // reported it). The send gate counts such a height as no confirmation. An entry leaves when the wallet proves
+    // a height for the hash (BRWalletUpdateTransactions) or a reorg takes the height away. Hashes, not pointers:
+    // a removed transaction leaves nothing dangling. Empty in production (nothing calls the unproven update).
+    UInt256 *unprovenHeights;
     BRUTXO *utxos;
     BRUTXO *assetUtxos;
     // Outpoints an out-of-band authority (the Kotlin asset layer) has told us carry
@@ -661,6 +666,7 @@ BRWallet *BRWalletNew(BRTransaction *transactions[], size_t txCount, BRMasterPub
     array_new(wallet->assetOverrides, 10);
     array_new(wallet->ddUtxos, 30);
     array_new(wallet->transactions, txCount + 100);
+    array_new(wallet->unprovenHeights, 1);
     wallet->feePerKb = DEFAULT_FEE_PER_KB;
     wallet->masterPubKey = mpk;
     wallet->addrGen = _brNextAddrGen();   // distinct from every prior wallet in this process
@@ -3040,6 +3046,33 @@ int BRWalletTransactionIsVerified(BRWallet *wallet, const BRTransaction *tx)
     return r;
 }
 
+// The send gate's mark takes heights only: TX_UNCONFIRMED is a stamp, and nothing above it is a height either.
+static int _BRWalletIsMarkHeight(uint32_t blockHeight)
+{
+#ifdef SEND_GATE_RED_MARK_RANGE
+    return blockHeight != TX_UNCONFIRMED;   // comparison arm only (send_gate_kat)
+#else
+    return blockHeight < TX_UNCONFIRMED;
+#endif
+}
+
+// The send gate: txHash's present height was written on a server's word. Caller holds wallet->lock.
+static void _BRWalletHeightUnproven(BRWallet *wallet, UInt256 txHash)
+{
+    for (size_t i = array_count(wallet->unprovenHeights); i > 0; i--) {
+        if (UInt256Eq(wallet->unprovenHeights[i - 1], txHash)) return;
+    }
+    array_add(wallet->unprovenHeights, txHash);
+}
+
+// The send gate: txHash's height is the wallet's own again (proven, or taken away). Caller holds wallet->lock.
+static void _BRWalletHeightProven(BRWallet *wallet, UInt256 txHash)
+{
+    for (size_t i = array_count(wallet->unprovenHeights); i > 0; i--) {
+        if (UInt256Eq(wallet->unprovenHeights[i - 1], txHash)) array_rm(wallet->unprovenHeights, i - 1);
+    }
+}
+
 // set the block heights and timestamps for the given transactions
 // use height TX_UNCONFIRMED and timestamp 0 to indicate a tx should remain marked as unverified (not 0-conf safe)
 // BRWalletUpdateTransactions, and its unproven form (`unproven` != 0, a height a server reported): each record is
@@ -3067,11 +3100,14 @@ static void _BRWalletUpdateTransactions(BRWallet *wallet, const UInt256 txHashes
     }
 #ifndef SEND_GATE_RED_MARK_PROVEN
     // A height the wallet proved is a block it verified: the send gate's mark is never below it.
-    if (! unproven && blockHeight != TX_UNCONFIRMED && blockHeight > wallet->verifiedMark) wallet->verifiedMark = blockHeight;
+    if (! unproven && _BRWalletIsMarkHeight(blockHeight) && blockHeight > wallet->verifiedMark) wallet->verifiedMark = blockHeight;
 #endif
 
     for (i = 0, j = 0; txHashes && i < txCount; i++) {
         tx = BRSetGet(wallet->allTx, &txHashes[i]);
+        // The send gate: a proven update is the wallet's own word on this hash, whatever it says, so a height a
+        // server wrote earlier no longer stands in for it (also when the proven height equals the reported one).
+        if (tx && ! unproven) _BRWalletHeightProven(wallet, txHashes[i]);
         if (! tx || (tx->blockHeight == blockHeight && tx->timestamp == timestamp)) continue;
         if (unproven) {
 #ifndef SERVER_HEIGHT_OVERWRITE_UNFIXED
@@ -3082,6 +3118,7 @@ static void _BRWalletUpdateTransactions(BRWallet *wallet, const UInt256 txHashes
         oldHeight = tx->blockHeight;
         tx->timestamp = timestamp;
         tx->blockHeight = blockHeight;
+        if (unproven && blockHeight != TX_UNCONFIRMED) _BRWalletHeightUnproven(wallet, txHashes[i]);
         if (oldHeight != TX_UNCONFIRMED && blockHeight == TX_UNCONFIRMED) _BRWalletSigCheckForget(tx);
         
         if (_BRWalletContainsTx(wallet, tx)) {
@@ -3133,7 +3170,7 @@ void BRWalletSetTxUnconfirmedAfter(BRWallet *wallet, uint32_t blockHeight)
 #ifndef SEND_GATE_RED_REORG
     // The send gate's mark follows the heights taken away below, in this same hold of the lock: nothing above
     // the join height is verified any more.
-    wallet->verifiedMark = blockHeight;
+    if (_BRWalletIsMarkHeight(blockHeight)) wallet->verifiedMark = blockHeight;
 #endif
     count = i = array_count(wallet->transactions);
     while (i > 0 && wallet->transactions[i - 1]->blockHeight > blockHeight) i--;
@@ -3143,6 +3180,7 @@ void BRWalletSetTxUnconfirmedAfter(BRWallet *wallet, uint32_t blockHeight)
 
     for (j = 0; j < count; j++) {
         wallet->transactions[i + j]->blockHeight = TX_UNCONFIRMED;
+        _BRWalletHeightProven(wallet, wallet->transactions[i + j]->txHash);   // no height left to be unproven
         _BRWalletSigCheckForget(wallet->transactions[i + j]);   // its block no longer accepts it
         hashes[j] = wallet->transactions[i + j]->txHash;
     }
@@ -3170,8 +3208,9 @@ void BRWalletSetBlockHeight(BRWallet *wallet, uint32_t blockHeight)
     pthread_mutex_lock(&wallet->lock);
     oldHeight = wallet->blockHeight;
     wallet->blockHeight = blockHeight;
-    // The send gate's mark only rises here: a rescan moves the tip back and keeps every height it proved.
-    if (blockHeight != TX_UNCONFIRMED && blockHeight > wallet->verifiedMark) wallet->verifiedMark = blockHeight;
+    // The send gate's mark only rises here. Whoever moves the tip back says separately how far the mark falls
+    // (BRWalletLowerVerifiedMark): this call alone cannot tell a tip that fell from one reported late.
+    if (_BRWalletIsMarkHeight(blockHeight) && blockHeight > wallet->verifiedMark) wallet->verifiedMark = blockHeight;
 
     if (wallet->coinbaseOutputs > 0 && ! (blockHeight >= oldHeight && blockHeight < wallet->nextMaturityHeight)) {
         oldBalance = wallet->balance;
@@ -3198,6 +3237,11 @@ void BRWalletSetBlockHeight(BRWallet *wallet, uint32_t blockHeight)
 //   SEND_GATE_RED_PROMOTE          G2 is skipped at the promote branch (_BRWalletRegisterTx)
 //   SEND_GATE_RED_REORG            a reorg does not lower the mark     (BRWalletSetTxUnconfirmedAfter)
 //   SEND_GATE_RED_MARK_PROVEN      a height the wallet proved does not raise the mark (_BRWalletUpdateTransactions)
+//   SEND_GATE_RED_MARK_RANGE       a value above TX_UNCONFIRMED is taken as the mark    (_BRWalletIsMarkHeight)
+//   SEND_GATE_RED_LOWER            BRWalletLowerVerifiedMark lowers nothing
+//   SEND_GATE_RED_UNPROVEN         a height a server reported counts as a proven one    (_BRWalletSendGateConfirmations)
+//   SEND_GATE_RED_MANAGER_MARK     the peer manager does not lower the mark when it moves its tip back (BRPeerManager.c)
+//   SEND_GATE_RED_PUBLISH_DEREF    a refused publish reads tx again after the manager lock is released (BRPeerManager.c)
 //   SEND_GATE_RED_SIGNER           G1 is skipped                       (BRSpendGate.h)
 //   SEND_GATE_RED_PUBLISH          G3 is skipped at the two publish entries        (BRPeerManager.c)
 //   SEND_GATE_RED_REQUESTED        _peerRequestedTx registers as before and serves (BRPeerManager.c)
@@ -3216,6 +3260,20 @@ static int _BRWalletTxSpendsWalletCoin(BRWallet *wallet, const BRTransaction *tx
     }
 
     return 0;
+}
+
+// Confirmations of one of the wallet's transactions, for the gate: counted against the mark, and none at all
+// for a height the wallet did not prove itself. Caller holds wallet->lock.
+static uint32_t _BRWalletSendGateConfirmations(BRWallet *wallet, const BRTransaction *t, uint32_t mark)
+{
+#ifndef SEND_GATE_RED_UNPROVEN
+    if (t->blockHeight != TX_UNCONFIRMED) {
+        for (size_t i = array_count(wallet->unprovenHeights); i > 0; i--) {
+            if (UInt256Eq(wallet->unprovenHeights[i - 1], t->txHash)) return 0;
+        }
+    }
+#endif
+    return BRSendGateConfirmations(t->blockHeight, mark);
 }
 
 // The gate for the wallet. Caller holds wallet->lock.
@@ -3238,7 +3296,7 @@ static BRSendGateAnswer _BRWalletSendGate(BRWallet *wallet)
     // Newest first, so that of several sends with the same count the latest is named.
     for (size_t i = array_count(wallet->transactions); i > 0; i--) {
         const BRTransaction *t = wallet->transactions[i - 1];
-        uint32_t n = BRSendGateConfirmations(t->blockHeight, mark);
+        uint32_t n = _BRWalletSendGateConfirmations(wallet, t, mark);
 
         if (n >= BR_SEND_GATE_CONFIRMATIONS) continue;
 #ifndef SEND_GATE_RED_INVALID
@@ -3329,13 +3387,15 @@ int BRWalletSendGateSignerAllows(BRWallet *wallet, const BRTransaction *tx)
     return r;
 }
 
-int BRWalletSendGatePublishAllows(BRWallet *wallet, const BRTransaction *tx)
+int BRWalletSendGatePublishAllows(BRWallet *wallet, const BRTransaction *tx, int *isWalletsObject)
 {
     int r = 1;
 
     assert(wallet != NULL);
     assert(tx != NULL);
     pthread_mutex_lock(&wallet->lock);
+    // Who owns tx, decided here while the wallet's record cannot go away, by identity alone.
+    if (isWalletsObject) *isWalletsObject = (BRSetGet(wallet->allTx, tx) == tx);
 
     if (_BRWalletSendGateIsEnforced(wallet)) {
         BRSendGateTxAnswer a = _BRWalletSendGateForTx(wallet, tx);
@@ -3401,6 +3461,19 @@ uint32_t BRWalletVerifiedMark(BRWallet *wallet)
     mark = wallet->verifiedMark;
     pthread_mutex_unlock(&wallet->lock);
     return mark;
+}
+
+// For the peer manager: nothing above height is verified on the chain it follows now. Never raises the mark.
+void BRWalletLowerVerifiedMark(BRWallet *wallet, uint32_t height)
+{
+    assert(wallet != NULL);
+    pthread_mutex_lock(&wallet->lock);
+#ifndef SEND_GATE_RED_LOWER
+    if (height < wallet->verifiedMark) wallet->verifiedMark = height;
+#else
+    (void)height;
+#endif
+    pthread_mutex_unlock(&wallet->lock);
 }
 
 // For the platform only, at load: the mark it saved beside the transaction checkpoint. Never lowers the mark.
@@ -3647,6 +3720,7 @@ void BRWalletFree(BRWallet *wallet)
 {
     assert(wallet != NULL);
     pthread_mutex_lock(&wallet->lock);
+    array_free(wallet->unprovenHeights);
     BRSetFree(wallet->allAddrs);
     BRSetFree(wallet->usedAddrs);
 #ifndef WALLET_FOREIGN_TX_BOUND_UNFIXED

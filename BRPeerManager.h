@@ -754,6 +754,12 @@ const char *BRPeerManagerDownloadPeerName(BRPeerManager *manager);
 //   ECANCELED  the wallet removed the transaction (BRPeerManagerRemoveTransaction) while pending
 //   EALREADY   a publish of a transaction whose earlier publish is still pending is answered at
 //              once with EALREADY; the earlier publish's callback carries the verdict
+//   BR_SEND_GATE_EPUBLISH  the wallet's send gate keeps it off the network (BRSendGate.h): it spends a
+//              wallet coin and the wallet does not hold it as valid, or the wallet does not hold it and
+//              its history is not complete. Answered at once, on the caller's thread; the transaction is
+//              not listed and not announced, and it is released. Register a send with
+//              BRWalletRegisterOwnSend first and publish only on a verdict that is not GATE_CLOSED.
+//              Never answered for a wallet whose gate is not enforced yet.
 // The callback may be invoked from a peer thread, from the caller's own thread (synchronous
 // failures and EALREADY), and from whichever thread frees the manager.
 //
@@ -807,6 +813,8 @@ int BRPeerManagerHasDandelionPeer(BRPeerManager *manager);
 // BRPeerManagerPublishTx for a normal flood; the manager took nothing). When it returns 1 the
 // manager owns tx — do not BRTransactionFree(tx) after — and callback follows the same
 // exactly-once contract as BRPeerManagerPublishTx (EALREADY if an earlier publish is pending).
+// A transaction the wallet's send gate keeps off the network is answered BR_SEND_GATE_EPUBLISH and
+// this returns 1 (taken and released): the caller must NOT fall back to a flood for it.
 int BRPeerManagerStemPublishTx(BRPeerManager *manager, BRTransaction *tx, void *info,
                                void (*callback)(void *info, int error));
 

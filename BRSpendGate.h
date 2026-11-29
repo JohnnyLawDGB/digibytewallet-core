@@ -11,6 +11,9 @@
 //
 //  BRSignedSpendGate(wallet, tx, now), for a transaction already signed:
 //    1. no tx, or no inputs                                        -> 0
+//   1a. a wallet is given and its send gate refuses tx (G1,
+//       BRWalletSendGateSignerAllows, BRSendGate.h)                 -> 0, nothing claimed. Never refuses on a wallet
+//                                                                     whose gate is not enforced yet.
 //    2. a wallet is given and an input is spent there              -> 0, nothing claimed
 //    3. BRCoinReservationClaim(tx->txHash, inputs, now) refused    -> 0, nothing claimed
 //    4. a wallet is given and an input is spent there now (a send that registered meanwhile released its claim at
@@ -23,7 +26,7 @@
 //  Host KAT: digibytewallet-android native/src/test/host/coin_reservation_core_kat/.
 //  Comparison arms for that KAT only (tested by value or presence, in the consumer's unit): BR_SPEND_GUARD_UNFIXED=1
 //  (the guard allows everything), BR_SIGNED_SPEND_GATE_UNFIXED=1 (the gate lets everything through),
-//  BR_SIGNED_SPEND_GATE_RED_NO_RECHECK (step 4 is skipped).
+//  BR_SIGNED_SPEND_GATE_RED_NO_RECHECK (step 4 is skipped). For send_gate_kat: SEND_GATE_RED_SIGNER (step 1a is skipped).
 //  Header-only, static inline; no lock or clock of its own.
 //
 
@@ -72,6 +75,9 @@ static inline int BRSignedSpendGate(BRWallet *wallet, BRTransaction *tx, double 
     return 1;
 #else
     if (! tx || tx->inCount == 0) return 0;
+#ifndef SEND_GATE_RED_SIGNER
+    if (wallet && ! BRWalletSendGateSignerAllows(wallet, tx)) return 0;   // G1: no signature leaves for a send that cannot start
+#endif
     if (wallet && ! BRSpendGuardInputsUnspent(wallet, tx)) return 0;
     if (! BRCoinReservationClaim(tx->txHash, tx->inputs, tx->inCount, now)) return 0;
 #ifndef BR_SIGNED_SPEND_GATE_RED_NO_RECHECK

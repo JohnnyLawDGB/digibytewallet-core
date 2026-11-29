@@ -98,7 +98,10 @@
 //       the recipient paid other than once at the marker; another fee (report->signVerdict) -> NOT_APPROVED
 //   16. BRSpendGuardInputsUnspent is 0 (a send registered since 15)                       -> INPUT_SPENT
 //   17. BRWalletSignTransaction fails, or an input is left unsigned                       -> SIGN_FAILED
-//   18. BRSignedSpendGate refuses (a coin spent meanwhile, or claimed for another send)    -> GATE_REFUSED
+//   18. BRSignedSpendGate refuses (a coin spent meanwhile, or claimed for another send; or the
+//       wallet's send gate, BRSendGate.h: another send of this wallet has too few confirmations
+//       or the wallet's history is not complete, never on a wallet whose gate is not enforced
+//       yet). The signed transaction is released here and never returned                 -> GATE_REFUSED
 //  18a. BRAssetSignCheck, as in 15b, on the signed transaction is not BR_ASSET_SIGN_OK; the claim 18 took
 //       is released (report->signVerdict)                                               -> SIGNED_NOT_APPROVED
 //   19. SIGNED: *txOut is the signed transaction; the caller frees it (BRTransactionFree).

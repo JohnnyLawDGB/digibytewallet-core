@@ -11,7 +11,9 @@
 //  sendApprovedDigiDollar):
 //
 //     0. tx = BRTransactionParseSigned(bytes)       -- only where the send arrives as bytes
-//     1. BRWalletRegisterOwnSend(wallet, tx)        -- rule 1 below (Android: _registerWalletCopy)
+//     1. BRWalletRegisterOwnSend(wallet, tx)        -- rule 1 below (Android: _registerWalletCopy); read its
+//                                                      verdict, and on BR_OWN_SEND_GATE_CLOSED stop: release the
+//                                                      reservation, release tx, publish nothing
 //    1b. coin_reservation_release(tx->txHash)       -- immediately after 1, never before
 //     2. BRPeerManagerPublishTx(manager, tx, ctx, cb) with cb recording into a BRPublishRing
 //
@@ -31,7 +33,11 @@
 //     between, or it is a confirmed transaction the wallet keeps no record of), the copy is
 //     released here. The timestamp is set first because the wallet orders by it. Own sends are
 //     registered TRUSTED: this wallet signed them, so no input-signature check applies
-//     (BRWalletRegisterTransactionTrusted, bounty fix c7350fc).
+//     (BRWalletRegisterTransactionTrusted, bounty fix c7350fc). Since TX-QUEUE the registration is the
+//     own-send mode (BR_WALLET_REGISTER_OWN_SEND): checked exactly as trusted, behind the send gate (G2,
+//     BRSendGate.h). The verdict says what the wallet did; BR_OWN_SEND_GATE_CLOSED means the wallet holds
+//     nothing of this send and it must not be published (BRPeerManagerPublishTx would refuse it anyway, G3).
+//     On a wallet whose gate is not enforced yet the gate refuses nothing and the call does what it did before.
 //
 //     Register BEFORE publishing, so the send is in BRWalletTransactions() the moment the
 //     publish returns, and pass a NON-NULL callback to BRPeerManagerPublishTx: a NULL-callback
@@ -84,16 +90,29 @@ extern "C" {
 
 // ---- 1. register an own send ---------------------------------------------------------------
 
+// What BRWalletRegisterOwnSend did with a send.
+typedef enum {
+    BR_OWN_SEND_REFUSED = 0,     // the wallet does not hold it as one of its transactions: no wallet or tx, the
+                                 // copy could not be made, the registration refused it, or it is not a wallet
+                                 // transaction (kept as a non-wallet record, newly or already, or not kept)
+    BR_OWN_SEND_HELD,            // the wallet took its copy as one of its transactions
+    BR_OWN_SEND_ALREADY_HELD,    // the wallet already held it as one of its transactions (a republish)
+    BR_OWN_SEND_GATE_CLOSED,     // the send gate refused it (BRSendGate.h): the wallet holds nothing of it.
+                                 // The caller publishes nothing and releases tx.
+} BROwnSendVerdict;
+
 // Registers the wallet's own record of tx, a send this wallet signed, before tx itself is
-// handed to BRPeerManagerPublishTx. tx stays the caller's (and then the manager's); the wallet
-// gets an independent copy, or keeps the record it already has.
-static inline void BRWalletRegisterOwnSend(BRWallet *wallet, BRTransaction *tx)
+// handed to BRPeerManagerPublishTx. tx stays the caller's (and then the manager's) whatever the
+// verdict; the wallet gets an independent copy, or keeps the record it already has.
+static inline BROwnSendVerdict BRWalletRegisterOwnSend(BRWallet *wallet, BRTransaction *tx)
 {
     BRTransaction *walletCopy;
 
-    if (! wallet || ! tx) return;
+    if (! wallet || ! tx) return BR_OWN_SEND_REFUSED;
     if (! tx->timestamp) tx->timestamp = (uint32_t)time(NULL);
-    if (BRWalletTransactionForHash(wallet, tx->txHash)) return;   // already held: nothing to copy
+    if (BRWalletTransactionForHash(wallet, tx->txHash)) {          // already held: nothing to copy
+        return BRWalletSendGateForTx(wallet, tx).held ? BR_OWN_SEND_ALREADY_HELD : BR_OWN_SEND_REFUSED;
+    }
 
 #ifdef WALLET_SEND_SAME_OBJECT_UNFIXED
     // RED-gate shape only: the wallet registers the very object the manager is about to own.
@@ -102,11 +121,16 @@ static inline void BRWalletRegisterOwnSend(BRWallet *wallet, BRTransaction *tx)
 #else
     walletCopy = BRTransactionCopy(tx);
 #endif
-    if (! walletCopy) return;                                       // the peer relay-back re-registers
+    if (! walletCopy) return BR_OWN_SEND_REFUSED;                   // the peer relay-back re-registers
     BRWalletRegisterOutcome held = BR_WALLET_REGISTER_REFUSED;
-    BRWalletRegisterTransactionOutcome(wallet, walletCopy, BR_WALLET_REGISTER_TRUSTED, &held);
+    BRWalletRegisterTransactionOutcome(wallet, walletCopy, BR_WALLET_REGISTER_OWN_SEND, &held);
     // The copy is the wallet's only when the registration says the wallet took it (REGISTER-RESULT).
     if (walletCopy != tx && ! BRWalletRegisterOutcomeHeld(held)) BRTransactionFree(walletCopy);
+    if (held == BR_WALLET_REGISTER_GATE_CLOSED) return BR_OWN_SEND_GATE_CLOSED;
+    if (held == BR_WALLET_REGISTER_KEPT) return BR_OWN_SEND_HELD;
+    // Another thread registered the hash in between: the verdict is what the wallet holds now.
+    if (held == BR_WALLET_REGISTER_DUPLICATE && BRWalletSendGateForTx(wallet, tx).held) return BR_OWN_SEND_ALREADY_HELD;
+    return BR_OWN_SEND_REFUSED;
 }
 
 // ---- 2. the publish verdict ring -----------------------------------------------------------

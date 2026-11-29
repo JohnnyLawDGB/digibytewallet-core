@@ -45,8 +45,14 @@
 //  network refused, which unlocks its coins (Android 4.1.0, PublishOutcome.actionFor and
 //  RefusalHold.kt; the conflicted verdict holds the same way since 4.1.2).
 //
-//  Host KATs: digibytewallet-android native/src/test/host/stranded_send_kat/ and
-//  native/src/test/host/refusal_hold_kat/.
+//  ANCESTORS FIRST (TX-QUEUE, below the refusal hold). A send the sweep re-publishes goes out behind
+//  its unconfirmed wallet ancestors, in the same sweep, whatever their own schedule says, with one
+//  wait for the group. BRStrandedSendDecide is unchanged by it: the decision is still one send's; the
+//  plan is what the sweep then publishes. A platform that does not build the plan publishes as before.
+//
+//  Host KATs: digibytewallet-android native/src/test/host/stranded_send_kat/,
+//  native/src/test/host/refusal_hold_kat/ and (the wallet's ancestry walk)
+//  native/src/test/host/unconfirmed_ancestry_kat/.
 //  Header-only, static inline, no state of its own (the refusal hold's is the caller's).
 //
 
@@ -54,6 +60,7 @@
 #define BRStrandedSend_h
 
 #include "BRTransaction.h"   // TX_UNCONFIRMED
+#include "BRInt.h"           // UInt256, for the publish plan
 #include "BRPublishOutcome.h" // BRPublishOutcomeOf: the terminal verdict
 #include <stddef.h>
 #include <stdint.h>
@@ -277,6 +284,118 @@ static inline int BRStrandedRefusalHoldObserve(BRStrandedRefusalHold *hold, int 
     }
     return (int64_t)((uint64_t)nowMs - (uint64_t)hold->firstSeenMs) >= holdMs;
 #endif
+}
+
+// ---- Ancestors first: what one sweep publishes, and in what order ----
+//
+// The decision above is per send and each send has its own schedule, so a parent on its hourly hold
+// is not among the sends a sweep re-publishes when its child's turn comes, and sends taken in any
+// fixed order (Android: txid order) can put a child before its parent. A node that lacks the parent
+// holds the child as an orphan and does not relay it. Ordering the sweep's list cannot mend that: the
+// parent is not in the list. So the sweep builds a PLAN:
+//
+//   for each recorded send whose decision is BRStrandedRepublish, and that the platform may publish
+//   this sweep, in whatever order the platform takes them:
+//     1. count the send's attempt (as before: the schedule is the send's own, and it advances whether
+//        or not the wallet could name the send's whole ancestry);
+//     2. ask the wallet for its ancestry (BRWalletUnconfirmedAncestry: the unconfirmed wallet
+//        transactions it spends from, each after its own parents, then the send, last);
+//     3. BRStrandedPlanAddGroup.
+//   Then publish the plan's steps in order, each from the wallet's own copy, and after a step with
+//   waitAfter take the ONE wait of its group (Android: 15 s, then the relay count is read).
+//
+// What the plan guarantees:
+//   - a transaction is published after every unconfirmed wallet transaction it spends from;
+//   - an ancestor is published whatever the sweep decided for it: BRStrandedHold, or not recorded at
+//     all (a send made on another device has no record). Its own attempt count and last attempt are
+//     NOT touched by being carried: only its own turn counts against its schedule;
+//   - a transaction is published at most once per sweep, however many of the sweep's sends stand on it;
+//   - one wait per group that published anything. A group that adds nothing (everything already in
+//     the plan) adds no wait.
+// Bounded: an ancestor goes out only behind a send whose own bounded schedule fired.
+//
+// What the platform still decides, for EVERY member of a group and not only the send: a transaction it
+// may not publish this sweep (Android: a Dandelion++ stem still under its embargo; a send the user asked
+// to cancel) keeps the whole group out, and no attempt is counted, as for the send alone today. A child
+// published without that member is what this rule exists to stop.
+//
+// Publishing each step to the peers connected at that moment is the platform's publish call; a peer
+// that connects between two steps of a group gets only the later ones, and a later sweep mends it.
+
+// The most transactions one group is asked for: a send and 24 unconfirmed ancestors, which is all a
+// node takes (ancestors plus the transaction itself may not be more than 25). The buffer to hand
+// BRWalletUnconfirmedAncestry. An ancestry longer than this comes back incomplete, as its oldest
+// members: they are published, the send is not, and it goes out on a later turn once they confirm.
+// A plain literal, so Swift's C importer sees it.
+#define BR_STRANDED_GROUP_MAX  25u
+
+// One transaction of a sweep's plan.
+typedef struct {
+    UInt256 txHash;   // publish this one, from the wallet's own copy of it
+    int waitAfter;    // 1: the last transaction of its group; take the group's one wait after it
+} BRStrandedPublishStep;
+
+// Whether the plan already names txHash.
+static inline int BRStrandedPlanContains(const BRStrandedPublishStep plan[], size_t planCount, UInt256 txHash)
+{
+    for (size_t i = 0; plan && i < planCount; i++) {
+        if (UInt256Eq(plan[i].txHash, txHash)) return 1;
+    }
+    return 0;
+}
+
+// Adds one send's group to the sweep's plan and returns the plan's new count.
+//   plan, planCount, planCap   the plan so far (planCount steps written) and its capacity
+//   ancestry, ancestryCount    BRWalletUnconfirmedAncestry's answer for the send: parents first, the
+//                              send itself last when the answer was complete. An incomplete answer
+//                              is added as it is (its members are the older part of the chain).
+// Each transaction of the group not already in the plan is appended, in the group's order; the last
+// one appended carries waitAfter. A group whose new transactions do not all fit in the plan adds
+// nothing, never a part of itself: the send's next turn takes it. So does an empty group, a NULL plan
+// or ancestry, or a planCount above planCap.
+static inline size_t BRStrandedPlanAddGroup(BRStrandedPublishStep plan[], size_t planCount, size_t planCap,
+                                            const UInt256 ancestry[], size_t ancestryCount)
+{
+    size_t fresh = 0, n = planCount;
+
+    if (! plan || ! ancestry || ancestryCount == 0 || planCount > planCap) return planCount;
+
+#ifdef STRANDED_ANCESTORS_UNFIXED
+    // RED ARM SEAM (stranded_send_kat): the sweep before the rule. Each send is published alone, in
+    // the order the sweep takes them, with a wait of its own.
+    if (planCount >= planCap) return planCount;
+    plan[n].txHash = ancestry[ancestryCount - 1];
+    plan[n].waitAfter = 1;
+    return n + 1;
+#else
+    for (size_t i = 0; i < ancestryCount; i++) {
+        int seen = BRStrandedPlanContains(plan, planCount, ancestry[i]);
+
+        for (size_t j = 0; ! seen && j < i; j++) seen = UInt256Eq(ancestry[j], ancestry[i]);
+        if (! seen) fresh++;
+    }
+
+    if (fresh == 0 || fresh > planCap - planCount) return planCount;
+
+    for (size_t i = 0; i < ancestryCount; i++) {
+        if (BRStrandedPlanContains(plan, n, ancestry[i])) continue;
+        plan[n].txHash = ancestry[i];
+        plan[n].waitAfter = 0;
+        n++;
+    }
+
+    plan[n - 1].waitAfter = 1;
+    return n;
+#endif
+}
+
+// The waits a plan takes: one per group that published anything.
+static inline size_t BRStrandedPlanWaits(const BRStrandedPublishStep plan[], size_t planCount)
+{
+    size_t waits = 0;
+
+    for (size_t i = 0; plan && i < planCount; i++) waits += plan[i].waitAfter ? 1 : 0;
+    return waits;
 }
 
 #ifdef __cplusplus

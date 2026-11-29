@@ -303,6 +303,37 @@ size_t BRWalletSelectableUTXOs(BRWallet *wallet, BRUTXO utxos[], size_t utxosCou
 // asked of one outpoint with its own walk budget); 0 otherwise.
 int BRWalletOutpointSelectable(BRWallet *wallet, UInt256 txHash, uint32_t n);
 
+// SELECT-DEPTH: the most unconfirmed generations a send this wallet builds may stand on. Selection takes
+// one of the wallet's own unconfirmed coins only while the coin's transaction has fewer than this many
+// unconfirmed generations above it (at most 23), so the send has at most 24 and is at most the 25th
+// transaction of its chain: a node refuses a transaction whose unconfirmed ancestors plus itself are
+// more than 25. Counted by generation along each input path, not by the number or size of the ancestors:
+// a send that merges several unconfirmed coins can pass this and still be over a node's count or size
+// limit. The one number every selection reads (BRWallet.c: SELECT_WALK_DEPTH). A plain literal, so
+// Swift's C importer sees it.
+#define BR_WALLET_MAX_UNCONFIRMED_ANCESTORS 24
+
+// REPUBLISH-ANCESTRY: what re-publishing the wallet's unconfirmed transaction txHash must publish, in
+// order: every unconfirmed wallet transaction it spends from, directly or through others, each after its
+// own parents, then txHash itself, last. A node that lacks a parent holds the child as an orphan and does
+// not relay it, so a child re-published without its parent goes nowhere; the stranded-send sweep's use of
+// this is BRStrandedSend.h (BRStrandedPlanAddGroup).
+//
+// Writes up to hashesCount hashes and returns the number written. *complete (may be NULL) is 1 when
+// txHash itself was written, so the list is the whole ancestry. It is 0 when the buffer was too small or
+// the walk ran out of its bounds (100 generations, 10,000 input visits); the hashes written are then
+// still parents first, and none is named without its own ancestors, so they may be published as they
+// are: they are the older part of the chain, the part a node can take.
+//
+// Writes nothing and answers 0 (and *complete 0) when the wallet does not hold txHash as one of its
+// transactions, when it holds it at a height (a confirmed transaction is never re-published), or when it
+// holds it as invalid (another transaction spent one of its inputs: it cannot confirm). Every hash
+// written is an unconfirmed transaction the wallet holds as valid at the time of the call.
+// An ancestor the wallet does not hold, holds at a height, or keeps only as a record that is not one of
+// its transactions is not listed. Changes nothing in the wallet.
+size_t BRWalletUnconfirmedAncestry(BRWallet *wallet, UInt256 txHash, UInt256 hashes[], size_t hashesCount,
+                                   int *complete);
+
 // wallet's unspent DigiDollar token UTXOs (SEND coin-selection input)
 size_t BRWalletDigiDollarUTXOs(BRWallet *wallet, BRUTXO utxos[], size_t utxosCount);
 

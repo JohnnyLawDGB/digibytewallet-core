@@ -26,6 +26,7 @@
 #define BRWallet_h
 
 #include "BRTransaction.h"
+#include "BRSendGate.h"
 #include "BRAddress.h"
 #include "BRBIP32Sequence.h"
 #include "BRInt.h"
@@ -367,6 +368,12 @@ typedef enum {
     BR_WALLET_REGISTER_DUPLICATE,     // the wallet already held a different record of tx's hash and did not
                                       // take tx (it may have moved its own record into its transactions). The
                                       // CALLER still owns tx and releases it.
+    BR_WALLET_REGISTER_GATE_CLOSED,   // BR_WALLET_REGISTER_OWN_SEND only: the send gate refused tx (BRSendGate.h).
+                                      // The wallet did not take tx, and did not move a non-wallet record of
+                                      // its hash into its transactions. The CALLER still owns tx and releases
+                                      // it. (One case keeps its ownership answer instead: when tx is the
+                                      // wallet's own non-wallet record passed back, the outcome stays
+                                      // KEPT_FOREIGN, the record stays where it was, and the return value is 0.)
 } BRWalletRegisterOutcome;
 
 // True when the outcome leaves tx with the wallet (KEPT or KEPT_FOREIGN): the caller must not release tx.
@@ -380,6 +387,13 @@ typedef enum {
     BR_WALLET_REGISTER_TRUSTED = 0,   // as BRWalletRegisterTransactionTrusted
     BR_WALLET_REGISTER_CHECKED = 1,   // as BRWalletRegisterTransaction
     BR_WALLET_REGISTER_UNPROVEN = 2,  // as BRWalletRegisterTransactionUnproven
+    BR_WALLET_REGISTER_OWN_SEND = 3,  // a send this wallet is starting now: checked as TRUSTED, and it passes the
+                                      // send gate first (G2, BRSendGate.h), in the same hold of the wallet lock
+                                      // as the insert. Refused by the gate, tx is neither inserted nor (when the
+                                      // wallet keeps a non-wallet record of its hash) moved into the wallet's
+                                      // transactions, and *outcome is BR_WALLET_REGISTER_GATE_CLOSED. A tx the
+                                      // wallet already holds as its own passes: a republish. On a wallet whose
+                                      // gate is not enforced yet this is exactly TRUSTED.
 } BRWalletRegisterCheck;
 
 // Registers tx with the given check. Returns what the three forms below return, and writes to *outcome
@@ -455,6 +469,65 @@ void BRWalletSetTxUnconfirmedAfter(BRWallet *wallet, uint32_t blockHeight);
 // after the wallet lock is released. Safe to call with the peer manager's lock held (manager -> wallet
 // order); it never calls back into the peer manager.
 void BRWalletSetBlockHeight(BRWallet *wallet, uint32_t blockHeight);
+
+// ---- the send gate (BRSendGate.h) ----------------------------------------------------------------------------
+
+// The gate for the wallet: open, waiting (with the txid and the count of the send it waits for), or history not
+// complete. Read under the wallet lock. The answer is the rule's whether or not the gate is enforced yet.
+BRSendGateAnswer BRWalletSendGate(BRWallet *wallet);
+
+// The gate for one transaction: does it spend a wallet coin, does the wallet already hold it, may it start. tx may
+// be unsigned (a send about to be signed) or signed. Read under the wallet lock, in one hold with the wallet's gate.
+BRSendGateTxAnswer BRWalletSendGateForTx(BRWallet *wallet, const BRTransaction *tx);
+
+// G1, for a signer: 1 when tx may be signed, or its signature may leave the signer. Always 1 while the gate is
+// not enforced; otherwise BRWalletSendGateForTx(wallet, tx).verdict == BR_SEND_GATE_TX_MAY_START. While the
+// history is not complete this refuses every transaction the wallet does not hold, whatever it spends: the wallet
+// cannot yet tell whose coins a sweep or a recovery move spends.
+int BRWalletSendGateSignerAllows(BRWallet *wallet, const BRTransaction *tx);
+
+// G3, for the publish: 1 when tx may be handed to the network. Always 1 while the gate is not enforced.
+// Otherwise 0 for a transaction that spends a wallet coin and that the wallet does not hold as valid, and 0 for
+// any transaction the wallet does not hold while the history is not complete.
+// *isWalletsObject (may be NULL) is set, in the same hold of the wallet lock, to 1 when tx is the very object the
+// wallet holds for its hash and 0 otherwise. A caller that refuses tx decides from it whether tx is its own to
+// release, and must not read tx again once it has dropped the lock that kept the wallet's record alive: the
+// wallet may free its own record at any moment after.
+int BRWalletSendGatePublishAllows(BRWallet *wallet, const BRTransaction *tx, int *isWalletsObject);
+
+// "History complete": the wallet's scan of the chain has reached the tip once since its transactions were last
+// cleared (a restore, a rebuild from chain, the crash-loop breaker). Off in a new wallet object.
+// FOR THE PLATFORM ONLY. Nothing in the core calls either of these two: the peer manager reports "sync
+// succeeded" when the headers arrive, and the scan can be far behind (send_gate_kat holds this by reading the
+// sources). The first call of either on a wallet also turns enforcement of the gate on for that wallet object,
+// for good (BRSendGate.h).
+void BRWalletSetHistoryComplete(BRWallet *wallet);
+void BRWalletClearHistoryComplete(BRWallet *wallet);
+int BRWalletHistoryComplete(BRWallet *wallet);
+
+// 1 once the platform has stated the history on this wallet object (the gate is enforced from then on).
+int BRWalletSendGateEnforced(BRWallet *wallet);
+
+// The verified mark confirmations are counted against: the highest tip this wallet has verified on the chain it
+// follows now. BRWalletSetBlockHeight and a proven height (BRWalletUpdateTransactions) raise it and never lower
+// it; a value that is not a height (at or above TX_UNCONFIRMED) is ignored. BRWalletSetTxUnconfirmedAfter (a
+// reorg) sets it to the join height, and BRWalletLowerVerifiedMark lowers it. At creation it is the highest
+// height among the loaded transactions.
+uint32_t BRWalletVerifiedMark(BRWallet *wallet);
+
+// Lowers the mark to height when it is above it; never raises it. FOR THE PEER MANAGER: called wherever it gives
+// up blocks above a height without going through BRWalletSetTxUnconfirmedAfter -- a rescan, a manager started on
+// a wallet object that already has a mark, a fork adopted without its join point -- so that a tip on a branch
+// the wallet has left does not count towards a confirmation. Lowering can only close the send gate. Safe to call
+// with the peer manager's lock held (manager -> wallet order).
+void BRWalletLowerVerifiedMark(BRWallet *wallet, uint32_t height);
+
+// Raises the mark to one the platform saved beside its transaction checkpoint (never lowers it; a value that is
+// not a height is ignored). FOR THE PLATFORM ONLY, at load, BEFORE a peer manager is created on the wallet:
+// nothing in the core calls it. A peer manager created on the wallet lowers the mark to the block it starts
+// from, so a seeded mark above that block does not survive: the count then follows the headers as they arrive.
+// The value must come from this wallet's own earlier sync and from nowhere else.
+void BRWalletSeedVerifiedMark(BRWallet *wallet, uint32_t mark);
 
 // returns the amount received by the wallet from the transaction (total outputs to change and/or receive addresses)
 uint64_t BRWalletAmountReceivedFromTx(BRWallet *wallet, const BRTransaction *tx);

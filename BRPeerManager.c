@@ -2856,7 +2856,7 @@ static void _peerHasTx(void *info, UInt256 txHash)
     BRTransaction *tx;
     void *txInfo = NULL;
     void (*txCallback)(void *, int) = NULL;
-    int isWalletTx = 0, hasPendingCallbacks = 0;
+    int isWalletTx = 0, hasPendingCallbacks = 0, listedObject = 0;
     size_t relayCount = 0;
     
     MGR_LOCK(manager);
@@ -2865,7 +2865,7 @@ static void _peerHasTx(void *info, UInt256 txHash)
 
     for (size_t i = array_count(manager->publishedTx); i > 0; i--) { // see if tx is in list of published tx
         if (UInt256Eq(manager->publishedTxHashes[i - 1], txHash)) {
-            if (! tx) tx = manager->publishedTx[i - 1].tx;
+            if (! tx) { tx = manager->publishedTx[i - 1].tx; listedObject = (tx != NULL); }
             txInfo = manager->publishedTx[i - 1].info;
             txCallback = manager->publishedTx[i - 1].callback;
             manager->publishedTx[i - 1].info = NULL;
@@ -2884,7 +2884,21 @@ static void _peerHasTx(void *info, UInt256 txHash)
         // tx is the wallet's own record or a tx this wallet published (signed itself)
         BRTransaction *registered = tx;
         BRWalletRegisterOutcome held = BR_WALLET_REGISTER_REFUSED;
-        isWalletTx = BRWalletRegisterTransactionOutcome(manager->wallet, tx, BR_WALLET_REGISTER_TRUSTED, &held);
+        // The send gate (G3, BRSendGate.h). A LISTED object the wallet holds no record of is a send of this
+        // wallet entering it here, so it registers as an own send and the gate may refuse it. The wallet's OWN
+        // record keeps the trusted mode: it can be a record kept as "not mine" that now touches the wallet's
+        // addresses (a transaction from another device), and this call is what moves it into the wallet's
+        // transactions. Such transactions are not held back by the gate; they close it.
+#if defined(SEND_GATE_RED_HASTX_RECORD)
+        BRWalletRegisterCheck mode = BR_WALLET_REGISTER_OWN_SEND;      // comparison arm only (send_gate_kat)
+        (void)listedObject;
+#elif defined(SEND_GATE_RED_HASTX_LISTED)
+        BRWalletRegisterCheck mode = BR_WALLET_REGISTER_TRUSTED;       // comparison arm only (send_gate_kat)
+        (void)listedObject;
+#else
+        BRWalletRegisterCheck mode = listedObject ? BR_WALLET_REGISTER_OWN_SEND : BR_WALLET_REGISTER_TRUSTED;
+#endif
+        isWalletTx = BRWalletRegisterTransactionOutcome(manager->wallet, tx, mode, &held);
         if (isWalletTx) tx = BRWalletTransactionForHash(manager->wallet, tx->txHash);
         // If the wallet took a listed object here, the entry follows it to the wallet's ownership.
 #ifndef PUBLISH_OWNED_FOLLOWS_UNFIXED
@@ -4681,6 +4695,11 @@ static BRMerkleBlock *_peerRelayedBlockOnce(void *info, BRMerkleBlock *block)
             else {
                 peer_log(peer, "reorg fork-join point is no longer in the retained block window — adopting the "
                          "longer fork at height %"PRIu32" without a confirmation roll-back", block->height);
+#ifndef SEND_GATE_RED_MANAGER_MARK
+                // The send gate's mark must not stay above the fork being adopted. (It cannot take away the
+                // heights of transactions the old branch confirmed above the unknown join: see the comment above.)
+                BRWalletLowerVerifiedMark(manager->wallet, block->height);
+#endif
             }
 #endif
 
@@ -5139,7 +5158,7 @@ static BRTransaction *_peerRequestedTx(void *info, UInt256 txHash)
     BRTransaction *tx = NULL;
     void *txInfo = NULL;
     void (*txCallback)(void *, int) = NULL;
-    int hasPendingCallbacks = 0, error = 0;
+    int hasPendingCallbacks = 0, error = 0, answer = 0;
 
     MGR_LOCK(manager);
 
@@ -5174,10 +5193,32 @@ static BRTransaction *_peerRequestedTx(void *info, UInt256 txHash)
         // the wallet's embargo the stem propagated when the stem peer may yet drop it.
         if (! _BRPeerManagerIsStemming(manager, txHash)) _BRTxPeerListAddPeer(&manager->txRelays, txHash, peer);
         BRWalletRegisterOutcome held = BR_WALLET_REGISTER_REFUSED;
-        BRWalletRegisterTransactionOutcome(manager->wallet, tx, BR_WALLET_REGISTER_TRUSTED, &held);   // a tx this wallet published (signed itself)
+#ifdef SEND_GATE_RED_REQUESTED
+        // Comparison arm only (send_gate_kat): the earlier shape, registered as plain trusted and served.
+        BRWalletRegisterTransactionOutcome(manager->wallet, tx, BR_WALLET_REGISTER_TRUSTED, &held);
+#else
+        // A tx this wallet published (signed itself) entering the wallet here is a send of this wallet, so it
+        // registers as an own send: checked as trusted, behind the send gate (G3, BRSendGate.h).
+        BRWalletRegisterTransactionOutcome(manager->wallet, tx, BR_WALLET_REGISTER_OWN_SEND, &held);
+#endif
         // If the wallet took the listed object here, the entry follows it to the wallet's ownership.
 #ifndef PUBLISH_OWNED_FOLLOWS_UNFIXED
         _BRPeerManagerOwnershipFollowsObject(manager, tx, held);
+#endif
+#ifndef SEND_GATE_RED_REQUESTED
+        // A listed transaction the gate keeps off the network is not served. The publish entries refuse such a
+        // transaction before it is listed, so this is met only if a later change lists one, or if the wallet
+        // came to know the coin it spends after it was listed. The peer is not counted as a relay, the entry
+        // leaves the list through the one drop site (its object released iff the list owns it), and a publish
+        // still waiting on it is answered with the gate's code, once, after the unlock.
+        if (held == BR_WALLET_REGISTER_GATE_CLOSED || ! BRWalletSendGatePublishAllows(manager->wallet, tx, NULL)) {
+            _BRTxPeerListRemovePeer(manager->txRelays, txHash, peer);
+            for (size_t i = array_count(manager->publishedTx); i > 0; i--) {
+                if (UInt256Eq(manager->publishedTxHashes[i - 1], txHash)) _BRPeerManagerDropEntry(manager, i - 1, BR_SEND_GATE_EPUBLISH);
+            }
+            answer = BR_SEND_GATE_EPUBLISH;
+            tx = NULL;
+        }
 #endif
     }
 
@@ -5204,7 +5245,7 @@ static BRTransaction *_peerRequestedTx(void *info, UInt256 txHash)
 #endif
 #endif
     MGR_UNLOCK(manager);
-    if (txCallback) txCallback(txInfo, 0);
+    if (txCallback) txCallback(txInfo, answer);   // 0: a peer asked for it; the gate's code when it was not served
     _BRPeerManagerFlushAnswers(manager);   // an invalid request's EINVAL, if the entry was dropped
     return tx;
 }
@@ -5546,6 +5587,12 @@ BRPeerManager *BRPeerManagerNewEx(const BRChainParams *params, BRWallet *wallet,
     }
 
     BRWalletSetBlockHeight(manager->wallet, manager->lastBlock->height);   // the initial verified tip
+#ifndef SEND_GATE_RED_MANAGER_MARK
+    // The send gate's mark (BRSendGate.h): a wallet object that already has one -- from an earlier manager, from
+    // its loaded transactions, from the platform -- may have stood on blocks above this start, on a branch this
+    // manager cannot vouch for. Nothing above the start block is verified here until this manager verifies it.
+    BRWalletLowerVerifiedMark(manager->wallet, manager->lastBlock->height);
+#endif
     
     printf("BITCOIN_TESTNET=%d\n", BITCOIN_TESTNET);
     
@@ -9644,6 +9691,11 @@ void BRPeerManagerRescan(BRPeerManager *manager)
         }
 
         BRWalletSetBlockHeight(manager->wallet, manager->lastBlock->height);   // the tip moved back; the wallet follows
+#ifndef SEND_GATE_RED_MANAGER_MARK
+        // The send gate's mark follows it down: the chain fetched again from here need not be the one the old tip
+        // was on. A send confirmed above this height counts no confirmation until the headers pass it again.
+        BRWalletLowerVerifiedMark(manager->wallet, manager->lastBlock->height);
+#endif
         
         if (manager->downloadPeer) { // disconnect the current download peer so a new random one will be selected
             for (size_t i = array_count(manager->peers); i > 0; i--) {
@@ -9822,12 +9874,40 @@ int BRPeerManagerHasDandelionPeer(BRPeerManager *manager)
     return r;
 }
 
+#ifdef SEND_GATE_KAT_REFUSAL_HOOK
+void send_gate_kat_refusal_hook(BRPeerManager *manager);   // host KAT only; never defined in a production build
+#endif
+
 int BRPeerManagerStemPublishTx(BRPeerManager *manager, BRTransaction *tx, void *info,
                                void (*callback)(void *info, int error))
 {
     assert(manager != NULL && tx != NULL);
     if (! BRTransactionIsSigned(tx)) return 0;   // let the flood path report EINVAL
     MGR_LOCK(manager);
+
+#ifndef SEND_GATE_RED_PUBLISH
+    // The send gate (G3, BRSendGate.h): a transaction that spends a wallet coin and that the wallet does not
+    // hold as valid is not listed and not announced. It is taken and released like a duplicate (never the
+    // wallet's own record), and answered with the gate's code, so the caller does not flood it instead.
+    // Whether tx is the wallet's own record is the gate's answer, taken under the wallet's lock while this lock
+    // still keeps a manager-routed removal out. After the unlock a wallet-owned tx may be freed at any moment,
+    // so it is not read again: not for its hash, not for a lookup.
+    int gateOwn = 0;
+    if (! BRWalletSendGatePublishAllows(manager->wallet, tx, &gateOwn)) {
+        MGR_UNLOCK(manager);
+#ifdef SEND_GATE_KAT_REFUSAL_HOOK
+        send_gate_kat_refusal_hook(manager);   // host KAT only: acts where another thread could
+#endif
+#ifdef SEND_GATE_RED_PUBLISH_DEREF
+        if (BRWalletTransactionForHash(manager->wallet, tx->txHash) != tx) BRTransactionFree(tx);   // comparison arm only
+        (void)gateOwn;
+#else
+        if (! gateOwn) BRTransactionFree(tx);
+#endif
+        if (callback) callback(info, BR_SEND_GATE_EPUBLISH);
+        return 1;
+    }
+#endif
 
     if (! manager->isConnected) { MGR_UNLOCK(manager); return 0; }
 
@@ -9928,6 +10008,7 @@ void BRPeerManagerPublishTx(BRPeerManager *manager, BRTransaction *tx, void *inf
 {
     assert(manager != NULL);
     assert(tx != NULL && BRTransactionIsSigned(tx));
+    int gateOwn = 0;   // G3: tx is the wallet's own record (the gate's answer; see the refusal branch)
     if (tx) MGR_LOCK(manager);
     
     if (tx && ! BRTransactionIsSigned(tx)) {
@@ -9938,6 +10019,26 @@ void BRPeerManagerPublishTx(BRPeerManager *manager, BRTransaction *tx, void *inf
         tx = NULL;
         if (callback) callback(info, EINVAL); // transaction not signed
     }
+#ifndef SEND_GATE_RED_PUBLISH
+    else if (tx && ! BRWalletSendGatePublishAllows(manager->wallet, tx, &gateOwn)) {
+        // The send gate (G3, BRSendGate.h): a transaction that spends a wallet coin and that the wallet does
+        // not hold as valid is not listed and not announced, connected or not. Ours to release unless it is
+        // the wallet's own record. Which it is comes from the gate's answer, taken under the wallet's lock
+        // while this lock still keeps a manager-routed removal out; after the unlock a wallet-owned tx may be
+        // freed at any moment, so it is not read again: not for its hash, not for a lookup.
+        MGR_UNLOCK(manager);
+#ifdef SEND_GATE_KAT_REFUSAL_HOOK
+        send_gate_kat_refusal_hook(manager);   // host KAT only: acts where another thread could
+#endif
+#ifdef SEND_GATE_RED_PUBLISH_DEREF
+        if (BRWalletTransactionForHash(manager->wallet, tx->txHash) != tx) BRTransactionFree(tx);   // comparison arm only
+#else
+        if (! gateOwn) BRTransactionFree(tx);
+#endif
+        tx = NULL;
+        if (callback) callback(info, BR_SEND_GATE_EPUBLISH);
+    }
+#endif
     else if (tx && ! manager->isConnected) {
         int connectFailureCount = manager->connectFailureCount;
 

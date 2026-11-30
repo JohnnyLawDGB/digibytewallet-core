@@ -1791,13 +1791,28 @@ static int _BRWalletTxIsOwnUnconfirmed(BRWallet *wallet, const BRTransaction *tx
 
 #define SELECT_WALK_BUDGET 10000   // input visits per selection, for every own-unconfirmed check together
 
+// SELECT-DEPTH: the generations the own-unconfirmed walk may read, the coin's own transaction counted
+// as the first. The one definition: every selection (the plain send, BRWalletSelectableUTXOs,
+// BRWalletOutpointSelectable, BRWalletMaxOutputAmount, the DigiDollar send's fee coins) asks
+// _BRWalletUtxoSelectable, which passes it. With BR_WALLET_MAX_UNCONFIRMED_ANCESTORS (24) a coin is
+// selectable when its transaction has at most 23 unconfirmed generations above it, so the send that
+// spends it has at most 24 and is at most the 25th transaction of its chain. A node refuses a
+// transaction when its unconfirmed ancestors plus itself are more than 25. Until TX-QUEUE this was 25:
+// a coin whose transaction had 24 was taken, and the send was the 26th.
+#ifdef SELECT_DEPTH_UNFIXED
+// RED ARM SEAM (unconfirmed_ancestry_kat): the walk before the fix, one generation too deep.
+#define SELECT_WALK_DEPTH (BR_WALLET_MAX_UNCONFIRMED_ANCESTORS + 1)
+#else
+#define SELECT_WALK_DEPTH BR_WALLET_MAX_UNCONFIRMED_ANCESTORS
+#endif
+
 // Coin selection takes confirmed coins on its first pass and the wallet's own unconfirmed change on
 // its second; an unconfirmed coin received from someone else is never selected. `budget` is the one
 // SELECT_WALK_BUDGET of the calling selection. Caller holds wallet->lock.
 static int _BRWalletUtxoSelectable(BRWallet *wallet, const BRTransaction *tx, int pass, int *budget)
 {
     if (tx->blockHeight != TX_UNCONFIRMED) return pass == 0;
-    return pass == 1 && _BRWalletTxIsOwnUnconfirmed(wallet, tx, 25, budget);
+    return pass == 1 && _BRWalletTxIsOwnUnconfirmed(wallet, tx, SELECT_WALK_DEPTH, budget);
 }
 
 // Either pass: confirmed, or the wallet's own unconfirmed. Caller holds wallet->lock.
@@ -2983,6 +2998,70 @@ static int _BRWalletTxIsValid(BRWallet *wallet, const BRTransaction *tx, int dep
     }
     
     return r;
+}
+
+// REPUBLISH-ANCESTRY. Bounds of one ancestry question: input visits, and unconfirmed generations it may
+// descend (TX_VALID_DEPTH's reasoning: a peer can relay a chain without limit, and the stack must not
+// follow it). A question that runs out of either is answered "not complete".
+#define ANCESTRY_WALK_BUDGET 10000
+#define ANCESTRY_WALK_DEPTH  100
+
+// Puts tx behind its unconfirmed wallet ancestors in hashes. Returns 1 when tx is in hashes afterwards
+// (written now, or already there from another path), 0 when it could not be: an ancestor could not be,
+// the buffer is full, or a bound ran out. A transaction is written only after every one of its
+// unconfirmed wallet parents, so whatever is in hashes at any moment is parents first and names no
+// transaction without its ancestors. Caller holds wallet->lock.
+static int _BRWalletAncestryAdd(BRWallet *wallet, const BRTransaction *tx, UInt256 hashes[], size_t hashesCount,
+                                size_t *count, int depth, int *budget)
+{
+    for (size_t i = 0; i < *count; i++) {
+        if (UInt256Eq(hashes[i], tx->txHash)) return 1;
+    }
+
+    if (depth <= 0 || BRSetContains(wallet->invalidTx, tx)) return 0;
+
+#ifndef ANCESTRY_WALK_UNFIXED
+    for (size_t i = 0; i < tx->inCount; i++) {
+        BRTransaction *p;
+
+        if (--*budget < 0) return 0;
+        p = BRSetGet(wallet->allTx, &tx->inputs[i].txHash);
+        // Not held, confirmed, or a kept record that is not one of the wallet's transactions: nothing
+        // of the wallet's to publish first.
+        if (! p || p->blockHeight != TX_UNCONFIRMED || BRSetContains(wallet->foreignTx, p)) continue;
+        if (! _BRWalletAncestryAdd(wallet, p, hashes, hashesCount, count, depth - 1, budget)) return 0;
+    }
+#else
+    // RED ARM SEAM (unconfirmed_ancestry_kat): the re-publish before the rule, the send alone.
+    (void)budget;
+#endif
+
+    if (*count >= hashesCount) return 0;
+    hashes[(*count)++] = tx->txHash;
+    return 1;
+}
+
+// REPUBLISH-ANCESTRY: what re-publishing the wallet's unconfirmed transaction txHash must publish, in
+// order (BRWallet.h has the contract). Returns the number of hashes written.
+size_t BRWalletUnconfirmedAncestry(BRWallet *wallet, UInt256 txHash, UInt256 hashes[], size_t hashesCount,
+                                   int *complete)
+{
+    size_t count = 0;
+    int budget = ANCESTRY_WALK_BUDGET, whole = 0;
+    BRTransaction *tx;
+
+    assert(wallet != NULL);
+    pthread_mutex_lock(&wallet->lock);
+    tx = BRSetGet(wallet->allTx, &txHash);
+
+    if (tx && hashes && hashesCount > 0 && tx->blockHeight == TX_UNCONFIRMED &&
+        ! BRSetContains(wallet->foreignTx, tx)) {
+        whole = _BRWalletAncestryAdd(wallet, tx, hashes, hashesCount, &count, ANCESTRY_WALK_DEPTH, &budget);
+    }
+
+    pthread_mutex_unlock(&wallet->lock);
+    if (complete) *complete = whole;
+    return count;
 }
 
 // true if tx cannot be immediately spent (i.e. if it or an input tx can be replaced-by-fee)

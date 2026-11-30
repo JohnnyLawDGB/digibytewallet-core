@@ -61,6 +61,7 @@
 
 #include "BRTransaction.h"   // TX_UNCONFIRMED
 #include "BRInt.h"           // UInt256, for the publish plan
+#include "BRWallet.h"        // BR_WALLET_MAX_UNCONFIRMED_ANCESTORS: the group size is held to it
 #include "BRPublishOutcome.h" // BRPublishOutcomeOf: the terminal verdict
 #include <stddef.h>
 #include <stdint.h>
@@ -296,13 +297,24 @@ static inline int BRStrandedRefusalHoldObserve(BRStrandedRefusalHold *hold, int 
 //
 //   for each recorded send whose decision is BRStrandedRepublish, and that the platform may publish
 //   this sweep, in whatever order the platform takes them:
-//     1. count the send's attempt (as before: the schedule is the send's own, and it advances whether
-//        or not the wallet could name the send's whole ancestry);
-//     2. ask the wallet for its ancestry (BRWalletUnconfirmedAncestry: the unconfirmed wallet
-//        transactions it spends from, each after its own parents, then the send, last);
-//     3. BRStrandedPlanAddGroup.
+//     1. ask the wallet for its ancestry (BRWalletUnconfirmedAncestry: the unconfirmed wallet
+//        transactions it spends from, each after its own parents, then the send, last). An EMPTY
+//        answer for a send the wallet holds, valid and unconfirmed, means the walk ran out of its
+//        bounds before it could name anything (BRWallet.h says when): the group is then the send
+//        alone, which is what the sweep published before this rule;
+//     2. BRStrandedPlanAddGroup;
+//     3. count the send's attempt only when BRStrandedGroupCountsAttempt says so: the group was
+//        taken, or every transaction of it was already in the plan. A group that did NOT FIT was
+//        not published and its turn is not used up: counted, a send that never fits in a fixed
+//        order would run through its attempts and its hourly turns without once going out.
 //   Then publish the plan's steps in order, each from the wallet's own copy, and after a step with
 //   waitAfter take the ONE wait of its group (Android: 15 s, then the relay count is read).
+//
+// SIZING. A group is at most BR_STRANDED_GROUP_MAX transactions when the ancestry was asked for
+// with a buffer of that size. A plan of BR_STRANDED_GROUP_MAX steps for each send the sweep
+// re-publishes therefore always fits, and "did not fit" never happens. A platform that caps its plan
+// lower must expect it, and takes the sends it could not fit first on the next sweep or accepts that
+// they wait: their attempts are not counted, so nothing is lost but time.
 //
 // What the plan guarantees:
 //   - a transaction is published after every unconfirmed wallet transaction it spends from;
@@ -312,7 +324,9 @@ static inline int BRStrandedRefusalHoldObserve(BRStrandedRefusalHold *hold, int 
 //   - a transaction is published at most once per sweep, however many of the sweep's sends stand on it;
 //   - one wait per group that published anything. A group that adds nothing (everything already in
 //     the plan) adds no wait.
-// Bounded: an ancestor goes out only behind a send whose own bounded schedule fired.
+// Bounded: an ancestor goes out only behind a send whose own bounded schedule fired. An ancestry the
+// wallet could not give whole is still a taken group: its older members go out and the send's
+// attempt is counted, so the schedule bounds that too.
 //
 // What the platform still decides, for EVERY member of a group and not only the send: a transaction it
 // may not publish this sweep (Android: a Dandelion++ stem still under its embargo; a send the user asked
@@ -322,18 +336,42 @@ static inline int BRStrandedRefusalHoldObserve(BRStrandedRefusalHold *hold, int 
 // Publishing each step to the peers connected at that moment is the platform's publish call; a peer
 // that connects between two steps of a group gets only the later ones, and a later sweep mends it.
 
-// The most transactions one group is asked for: a send and 24 unconfirmed ancestors, which is all a
-// node takes (ancestors plus the transaction itself may not be more than 25). The buffer to hand
+// The most transactions one group is asked for: a send and the unconfirmed generations a send of
+// this wallet may stand on (BR_WALLET_MAX_UNCONFIRMED_ANCESTORS, 24), which is also all a node takes
+// in one chain (ancestors plus the transaction itself may not be more than 25). The buffer to hand
 // BRWalletUnconfirmedAncestry. An ancestry longer than this comes back incomplete, as its oldest
 // members: they are published, the send is not, and it goes out on a later turn once they confirm.
-// A plain literal, so Swift's C importer sees it.
+// A plain literal, so Swift's C importer sees it; held to the wallet's number just below.
 #define BR_STRANDED_GROUP_MAX  25u
+
+// BR_STRANDED_GROUP_MAX is BR_WALLET_MAX_UNCONFIRMED_ANCESTORS + 1: a build fails here when one
+// moves without the other. (An array type of negative size; C99 and C++ both refuse it.)
+typedef char BRStrandedGroupMaxIsAncestorsPlusOne[
+    (BR_STRANDED_GROUP_MAX == (unsigned)BR_WALLET_MAX_UNCONFIRMED_ANCESTORS + 1u) ? 1 : -1];
 
 // One transaction of a sweep's plan.
 typedef struct {
     UInt256 txHash;   // publish this one, from the wallet's own copy of it
     int waitAfter;    // 1: the last transaction of its group; take the group's one wait after it
 } BRStrandedPublishStep;
+
+// What became of one send's group.
+typedef enum {
+    BRStrandedGroupAdded = 0,       // at least one transaction of it was appended to the plan
+    BRStrandedGroupAlreadyThere,    // every transaction of it was in the plan already: it goes out
+                                    // this sweep behind another send's group; nothing appended
+    BRStrandedGroupDidNotFit,       // NOT published: its new transactions do not all fit in the
+                                    // plan (or there is no plan). The plan is as it was
+    BRStrandedGroupEmpty            // no group was given (no ancestry, or a count of 0): nothing
+                                    // to publish. The plan is as it was
+} BRStrandedGroupResult;
+
+// Whether the sweep counts the send's attempt after offering its group: only when the group goes
+// out this sweep. A group that did not fit, and an empty one, are not attempts.
+static inline int BRStrandedGroupCountsAttempt(BRStrandedGroupResult result)
+{
+    return result == BRStrandedGroupAdded || result == BRStrandedGroupAlreadyThere;
+}
 
 // Whether the plan already names txHash.
 static inline int BRStrandedPlanContains(const BRStrandedPublishStep plan[], size_t planCount, UInt256 txHash)
@@ -344,38 +382,55 @@ static inline int BRStrandedPlanContains(const BRStrandedPublishStep plan[], siz
     return 0;
 }
 
-// Adds one send's group to the sweep's plan and returns the plan's new count.
-//   plan, planCount, planCap   the plan so far (planCount steps written) and its capacity
+// Offers one send's group to the sweep's plan and says what became of it.
+//   plan, planCount, planCap   the plan so far: *planCount steps written, capacity planCap.
+//                              *planCount is raised by the steps appended, and only for
+//                              BRStrandedGroupAdded
 //   ancestry, ancestryCount    BRWalletUnconfirmedAncestry's answer for the send: parents first, the
 //                              send itself last when the answer was complete. An incomplete answer
-//                              is added as it is (its members are the older part of the chain).
+//                              is offered as it is (its members are the older part of the chain); an
+//                              empty one is replaced by the send alone before the call (see above)
 // Each transaction of the group not already in the plan is appended, in the group's order; the last
 // one appended carries waitAfter. A group whose new transactions do not all fit in the plan adds
-// nothing, never a part of itself: the send's next turn takes it. So does an empty group, a NULL plan
-// or ancestry, or a planCount above planCap.
-static inline size_t BRStrandedPlanAddGroup(BRStrandedPublishStep plan[], size_t planCount, size_t planCap,
-                                            const UInt256 ancestry[], size_t ancestryCount)
+// nothing, never a part of itself, and the answer says so (BRStrandedGroupDidNotFit): it is not the
+// answer for a group that needed no room. A NULL plan or count, or a *planCount above planCap, has no
+// room for anything.
+static inline BRStrandedGroupResult BRStrandedPlanAddGroup(BRStrandedPublishStep plan[], size_t *planCount,
+                                                           size_t planCap, const UInt256 ancestry[],
+                                                           size_t ancestryCount)
 {
-    size_t fresh = 0, n = planCount;
+    size_t fresh = 0, n;
 
-    if (! plan || ! ancestry || ancestryCount == 0 || planCount > planCap) return planCount;
+    if (! ancestry || ancestryCount == 0) return BRStrandedGroupEmpty;
+#ifdef STRANDED_PLAN_FIT_UNFIXED
+    // RED ARM SEAM (stranded_send_kat): the answer before "did not fit" had one of its own. A group
+    // left out for room read the same as one already in the plan, and its attempt was counted.
+#define BR_STRANDED_NO_ROOM BRStrandedGroupAlreadyThere
+#else
+#define BR_STRANDED_NO_ROOM BRStrandedGroupDidNotFit
+#endif
+    if (! plan || ! planCount || *planCount > planCap) return BR_STRANDED_NO_ROOM;
+    n = *planCount;
 
 #ifdef STRANDED_ANCESTORS_UNFIXED
     // RED ARM SEAM (stranded_send_kat): the sweep before the rule. Each send is published alone, in
     // the order the sweep takes them, with a wait of its own.
-    if (planCount >= planCap) return planCount;
+    (void)fresh;
+    if (n >= planCap) return BR_STRANDED_NO_ROOM;
     plan[n].txHash = ancestry[ancestryCount - 1];
     plan[n].waitAfter = 1;
-    return n + 1;
+    *planCount = n + 1;
+    return BRStrandedGroupAdded;
 #else
     for (size_t i = 0; i < ancestryCount; i++) {
-        int seen = BRStrandedPlanContains(plan, planCount, ancestry[i]);
+        int seen = BRStrandedPlanContains(plan, n, ancestry[i]);
 
         for (size_t j = 0; ! seen && j < i; j++) seen = UInt256Eq(ancestry[j], ancestry[i]);
         if (! seen) fresh++;
     }
 
-    if (fresh == 0 || fresh > planCap - planCount) return planCount;
+    if (fresh == 0) return BRStrandedGroupAlreadyThere;
+    if (fresh > planCap - n) return BR_STRANDED_NO_ROOM;
 
     for (size_t i = 0; i < ancestryCount; i++) {
         if (BRStrandedPlanContains(plan, n, ancestry[i])) continue;
@@ -385,9 +440,11 @@ static inline size_t BRStrandedPlanAddGroup(BRStrandedPublishStep plan[], size_t
     }
 
     plan[n - 1].waitAfter = 1;
-    return n;
+    *planCount = n;
+    return BRStrandedGroupAdded;
 #endif
 }
+#undef BR_STRANDED_NO_ROOM
 
 // The waits a plan takes: one per group that published anything.
 static inline size_t BRStrandedPlanWaits(const BRStrandedPublishStep plan[], size_t planCount)

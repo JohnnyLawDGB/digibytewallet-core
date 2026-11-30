@@ -307,10 +307,18 @@ int BRWalletOutpointSelectable(BRWallet *wallet, UInt256 txHash, uint32_t n);
 // one of the wallet's own unconfirmed coins only while the coin's transaction has fewer than this many
 // unconfirmed generations above it (at most 23), so the send has at most 24 and is at most the 25th
 // transaction of its chain: a node refuses a transaction whose unconfirmed ancestors plus itself are
-// more than 25. Counted by generation along each input path, not by the number or size of the ancestors:
-// a send that merges several unconfirmed coins can pass this and still be over a node's count or size
-// limit. The one number every selection reads (BRWallet.c: SELECT_WALK_DEPTH). A plain literal, so
-// Swift's C importer sees it.
+// more than 25.
+//
+// IT IS A DEPTH, NOT A COUNT. The walk follows each input path up and stops at this many generations;
+// it does not add up the ancestors, nor their size. For a train (each send spending the change of the
+// one before) the two are the same number. A send that MERGES several unconfirmed coins can be within
+// this depth on every path and still have more than a node's 24 ancestors in all, or more than its
+// size limit; a node refuses that send and this wallet does not see it coming. Counting ancestors is
+// out of scope by the TX-QUEUE design (its section 1.1): under the send gate a new send has no
+// unconfirmed parent at all.
+//
+// The one number every selection reads (BRWallet.c: SELECT_WALK_DEPTH); BRStrandedSend.h holds
+// BR_STRANDED_GROUP_MAX to it plus one. A plain literal, so Swift's C importer sees it.
 #define BR_WALLET_MAX_UNCONFIRMED_ANCESTORS 24
 
 // REPUBLISH-ANCESTRY: what re-publishing the wallet's unconfirmed transaction txHash must publish, in
@@ -324,6 +332,18 @@ int BRWalletOutpointSelectable(BRWallet *wallet, UInt256 txHash, uint32_t n);
 // the walk ran out of its bounds (100 generations, 10,000 input visits); the hashes written are then
 // still parents first, and none is named without its own ancestors, so they may be published as they
 // are: they are the older part of the chain, the part a node can take.
+//
+// NOTHING WRITTEN, NOT COMPLETE, FOR A VALID SEND. The bounds can run out before anything is written,
+// and the answer is then 0 with *complete 0 although the wallet holds txHash, unconfirmed and valid:
+//   - more than 100 unconfirmed generations: a transaction is written only after its parents, and the
+//     walk never reaches the top of such a chain, so it writes none of it;
+//   - the 10,000 input visits used up first. EVERY input read is a visit, a confirmed one too, so it is
+//     the inputs of the chain that count, not its length: one transaction with more than 10,000 inputs,
+//     or eight generations of 1,301 inputs each, list nothing.
+// That answer does not say "do not publish". A platform that gets it for a transaction it knows the
+// wallet holds, unconfirmed and valid (BRWalletTransactionIsValid), publishes that transaction ALONE,
+// as it did before this function existed. The three cases just below answer the same 0 and are told
+// apart by those two questions, which the stranded-send sweep already asks.
 //
 // Writes nothing and answers 0 (and *complete 0) when the wallet does not hold txHash as one of its
 // transactions, when it holds it at a height (a confirmed transaction is never re-published), or when it

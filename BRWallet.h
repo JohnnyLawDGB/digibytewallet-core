@@ -123,6 +123,21 @@ int BRWalletHasLegacyFunds(BRWallet *wallet);
 // BIP84 masterPubKey — deriving P2TR over the m/84' key would produce unrecoverable addresses.
 void BRWalletSetTaprootKey(BRWallet *wallet, BRMasterPubKey taprootMpk);
 
+// ACCOUNT TREES. Two optional key trees beside the three every wallet has, for a seed first used in
+// another wallet app: the paths those apps keep coins on. Both are standard BIP32 under
+// "Bitcoin seed", each with an external (receive, chain 0) and an internal (change, chain 1) chain:
+//
+//   BR_WALLET_ACCOUNT_COINOMI_44   m/44'/20'/0'   P2PKH         ("D…" addresses)
+//   BR_WALLET_ACCOUNT_COINOMI_49   m/49'/20'/0'   P2SH-P2WPKH   ("S…" addresses)
+//
+// The names say Coinomi because that is where the work began; Ledger, Trezor and Securus use the
+// same two paths. A wallet has none unless a caller installs them (BRWalletOpen.h,
+// BRWalletOpenWithAccounts); a wallet without them derives, watches and signs exactly as before
+// these existed.
+#define BR_WALLET_ACCOUNT_COINOMI_44  0x1u
+#define BR_WALLET_ACCOUNT_COINOMI_49  0x2u
+#define BR_WALLET_ACCOUNTS_ALL        (BR_WALLET_ACCOUNT_COINOMI_44 | BR_WALLET_ACCOUNT_COINOMI_49)
+
 // not thread-safe, set callbacks once after BRWalletNew(), before calling other BRWallet functions
 // info is a void pointer that will be passed along with each callback call
 // void balanceChanged(void *, uint64_t) - called when the wallet balance changes

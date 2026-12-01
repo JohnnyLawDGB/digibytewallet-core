@@ -359,6 +359,33 @@ size_t BRKeySegwitAddress(BRKey* key, char* addr, size_t addrLen, uint8_t segwit
     return count;
 }
 
+// writes the P2SH-P2WPKH (BIP49) address for key to addr; see BRKey.h
+size_t BRKeyP2SHSegwitAddress(BRKey *key, char *addr, size_t addrLen)
+{
+    UInt160 pkh, scriptHash;
+    uint8_t redeem[22], data[21];
+
+    assert(key != NULL);
+    if (! key || ! addr || ! key->compressed) return 0;   // a witness program commits to a compressed key
+    pkh = BRKeyHash160(key);
+    if (UInt160IsZero(pkh)) return 0;
+
+    redeem[0] = OP_0;
+    redeem[1] = 20;
+    memcpy(&redeem[2], &pkh, 20);
+    BRHash160(&scriptHash, redeem, sizeof(redeem));
+#ifdef ACCOUNT_P2SH_MAINNET_ONLY_UNFIXED
+    // Comparison arm only (account_trees_kat); never defined in a production build. The scan
+    // encoder's shape: version 63 on every network, so on testnet the chain address never equals
+    // the address read off an output and nothing is credited.
+    data[0] = DIGIBYTE_SCRIPT_ADDRESS;
+#else
+    data[0] = BRNetworkIsTestnet() ? BITCOIN_SCRIPT_ADDRESS_TEST : DIGIBYTE_SCRIPT_ADDRESS;
+#endif
+    memcpy(&data[1], &scriptHash, 20);
+    return BRBase58CheckEncode(addr, addrLen, data, sizeof(data));
+}
+
 // signs md with key and writes signature to sig
 // returns the number of bytes written, or sigLen needed if sig is NULL
 // returns 0 on failure

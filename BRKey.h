@@ -96,6 +96,16 @@ size_t BRKeyAddress(BRKey *key, char *addr, size_t addrLen);
 // returns the number of bytes written, or addrLen needed if addr is NULL
 size_t BRKeySegwitAddress(BRKey* key, char* addr, size_t addrLen, uint8_t segwitVersion);
 
+// writes the P2SH-P2WPKH (BIP49) address for key to addr: Base58Check over the script-address
+// version byte and hash160 of the redeem script OP_0 <20-byte hash160(pubkey)>. The version byte
+// follows BRNetworkIsTestnet(), exactly as BRAddressFromScriptPubKey writes a P2SH output's address,
+// so an address written here always equals the address the wallet reads off an output that pays it.
+// Mainnet bytes equal BRDerivationAddress(…, BR_DERIVATION_FORMAT_P2SH_P2WPKH, …) in
+// BRRecoveryDerive.h, which is mainnet-only by design (it is a scan encoder, not a chain encoder).
+// returns the number of bytes written (including the NUL), or 0 on failure (an uncompressed or
+// invalid key, or a buffer too small)
+size_t BRKeyP2SHSegwitAddress(BRKey *key, char *addr, size_t addrLen);
+
 // signs md with key and writes signature to sig
 // returns the number of bytes written, or sigLen needed if sig is NULL
 // returns 0 on failure

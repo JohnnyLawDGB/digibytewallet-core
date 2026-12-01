@@ -53,6 +53,17 @@ extern "C" {
 #define SEQUENCE_GAP_LIMIT_EXTERNAL_LEGACY 150
 #define SEQUENCE_GAP_LIMIT_INTERNAL_LEGACY 50
 
+// Account trees (BRWalletOpen.h, BR_WALLET_ACCOUNT_*): m/44'/20'/0' and m/49'/20'/0', the paths
+// other wallet apps keep coins on. Other wallets use a gap of 20 on both chains, so the window must
+// be at least that at every moment of a scan, not only at open: an address up to 20 past the last
+// used one can be paid next. This wallet never hands out an account address, so there is no "+100
+// at open" as for its own chains: the window is 50 receive and 30 change unused addresses past the
+// last used one at install, after every use, and in the peer manager's look-ahead.
+#define BIP44_PURPOSE               44
+#define BIP49_PURPOSE               49
+#define SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT 50
+#define SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT 30
+
 #define SEQUENCE_GAP_LIMIT_EXTERNAL 10
 #define SEQUENCE_GAP_LIMIT_INTERNAL 5
 #define SEQUENCE_EXTERNAL_CHAIN     0
@@ -97,6 +108,18 @@ void BRBIP32PrivKeyBIP86(BRKey *key, const void *seed, size_t seedLen, uint32_t 
 // batch version — sets private key for each element in keys
 void BRBIP32PrivKeyListBIP86(BRKey keys[], size_t keysCount, const void *seed, size_t seedLen,
                              uint32_t chain, const uint32_t indexes[]);
+
+// returns the master public key of an account tree — derivation path N(m/purpose'/20'/0'), with the
+// standard "Bitcoin seed" HMAC key. purpose is BIP44_PURPOSE or BIP49_PURPOSE; any other value
+// returns BR_MASTER_PUBKEY_NONE. Use BRBIP32PubKey with chain/index for each child, as for every tree.
+BRMasterPubKey BRBIP32MasterPubKeyAccount(const void *seed, size_t seedLen, uint32_t purpose);
+
+// batch private keys of an account tree — sets keys[i] for path m/purpose'/20'/0'/chain/indexes[i],
+// "Bitcoin seed". The signing twin of BRBIP32MasterPubKeyAccount: the two read the HMAC key from one
+// definition, so a public key and its private key cannot come from different roots. A purpose other
+// than BIP44_PURPOSE or BIP49_PURPOSE sets no key.
+void BRBIP32PrivKeyListAccount(BRKey keys[], size_t keysCount, const void *seed, size_t seedLen,
+                               uint32_t purpose, uint32_t chain, const uint32_t indexes[]);
 
 // writes the public key for path N(m/0H/chain/index) to pubKey
 // returns number of bytes written, or pubKeyLen needed if pubKey is NULL

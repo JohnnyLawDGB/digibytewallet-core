@@ -526,6 +526,66 @@ void BRBIP32PrivKeyArrayPath(BRKey *key, const void *seed, size_t seedLen,
     var_clean(&secret, &chainCode);
 }
 
+// ── Account trees: m/44'/20'/0' and m/49'/20'/0' ─────────────────────────────────────────────
+//
+// The HMAC key both account functions below derive under. ONE definition, so the public key a
+// wallet's account chain is built from and the private key its signer derives always share a root.
+// Other wallet apps use the BIP32 standard "Bitcoin seed" for these paths; under "DigiByte seed"
+// (the legacy m/0H tree's key) every address would differ from theirs and no coin would be found.
+#ifdef ACCOUNT_KEYS_DIGIBYTE_ROOT_UNFIXED
+// Comparison arm only (account_trees_kat); never defined in a production build.
+#define BIP32_ACCOUNT_SEED_KEY BIP32_SEED_KEY
+#else
+#define BIP32_ACCOUNT_SEED_KEY BIP32_SEED_KEY_STANDARD
+#endif
+
+static int _BRBIP32AccountPurposeOK(uint32_t purpose)
+{
+    return purpose == BIP44_PURPOSE || purpose == BIP49_PURPOSE;
+}
+
+BRMasterPubKey BRBIP32MasterPubKeyAccount(const void *seed, size_t seedLen, uint32_t purpose)
+{
+    const uint32_t path[3] = { purpose | BIP32_HARD, DGB_COIN_TYPE | BIP32_HARD, BIP84_ACCOUNT | BIP32_HARD };
+
+    if (! _BRBIP32AccountPurposeOK(purpose)) return BR_MASTER_PUBKEY_NONE;
+    return BRBIP32MasterPubKeyPath(seed, seedLen, BIP32_ACCOUNT_SEED_KEY, path, 3);
+}
+
+void BRBIP32PrivKeyListAccount(BRKey keys[], size_t keysCount, const void *seed, size_t seedLen,
+                               uint32_t purpose, uint32_t chain, const uint32_t indexes[])
+{
+    UInt512 I;
+    UInt256 secret, chainCode, s, c;
+
+    assert(keys != NULL || keysCount == 0);
+    assert(seed != NULL || seedLen == 0);
+    assert(indexes != NULL || keysCount == 0);
+
+    if (! _BRBIP32AccountPurposeOK(purpose)) return;
+
+    if (keys && keysCount > 0 && (seed || seedLen == 0) && indexes) {
+        BRHMAC(&I, BRSHA512, sizeof(UInt512), BIP32_ACCOUNT_SEED_KEY, strlen(BIP32_ACCOUNT_SEED_KEY), seed, seedLen);
+        secret = *(UInt256 *)&I;
+        chainCode = *(UInt256 *)&I.u8[sizeof(UInt256)];
+        var_clean(&I);
+
+        _CKDpriv(&secret, &chainCode, purpose | BIP32_HARD);        // purpose'
+        _CKDpriv(&secret, &chainCode, DGB_COIN_TYPE | BIP32_HARD);  // 20'
+        _CKDpriv(&secret, &chainCode, BIP84_ACCOUNT | BIP32_HARD);  // 0'
+        _CKDpriv(&secret, &chainCode, chain);                       // chain
+
+        for (size_t i = 0; i < keysCount; i++) {
+            s = secret;
+            c = chainCode;
+            _CKDpriv(&s, &c, indexes[i]);
+            BRKeySetSecret(&keys[i], &s, 1);
+        }
+
+        var_clean(&secret, &chainCode, &c, &s);
+    }
+}
+
 // writes the base58check encoded serialized master private key (xprv) to str
 // returns number of bytes written including NULL terminator, or strLen needed if str is NULL
 size_t BRBIP32SerializeMasterPrivKey(char *str, size_t strLen, const void *seed, size_t seedLen)

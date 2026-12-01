@@ -38,6 +38,7 @@
 #include "BRWallet.h"
 #include "BRBIP32Sequence.h"
 #include <stddef.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -104,6 +105,45 @@ static inline BRWallet *BRWalletOpenFromSeed(const void *seed, size_t seedLen,
                                              BRTransaction *transactions[], size_t txCount)
 {
     return BRWalletOpenWithKeys(transactions, txCount, BRWalletMasterKeysFromSeed(seed, seedLen));
+}
+
+// ---- account trees (BRWallet.h, BR_WALLET_ACCOUNT_*) ------------------------------------------
+
+// Derives the master PUBLIC key of each account tree named in `accounts` from a BIP39 seed:
+// *bip44 = N(m/44'/20'/0'), *bip49 = N(m/49'/20'/0'), both under "Bitcoin seed". A key whose bit is
+// not set is written as BR_MASTER_PUBKEY_NONE. Public data, like BRWalletMasterKeys. The private
+// intermediates are zeroed inside the derivation; the caller still owns, and zeroes, the seed.
+//
+// Returns 1 when every named key was derived. Returns 0, with both keys BR_MASTER_PUBKEY_NONE, for
+// a bit outside BR_WALLET_ACCOUNTS_ALL (a caller built against a newer set must not get a wallet
+// that silently lacks a tree), for a missing seed, or for a named account with no pointer to write.
+// `accounts` == 0 returns 1 and derives nothing.
+static inline int BRWalletAccountKeysFromSeed(const void *seed, size_t seedLen, uint32_t accounts,
+                                              BRMasterPubKey *bip44, BRMasterPubKey *bip49)
+{
+    BRMasterPubKey none = BR_MASTER_PUBKEY_NONE, k44 = BR_MASTER_PUBKEY_NONE, k49 = BR_MASTER_PUBKEY_NONE;
+    int ok = 1;
+
+    if (bip44) *bip44 = none;
+    if (bip49) *bip49 = none;
+    if (accounts & ~BR_WALLET_ACCOUNTS_ALL) return 0;
+    if (accounts == 0) return 1;
+    if (! seed || seedLen == 0) return 0;
+    if ((accounts & BR_WALLET_ACCOUNT_COINOMI_44) && ! bip44) return 0;
+    if ((accounts & BR_WALLET_ACCOUNT_COINOMI_49) && ! bip49) return 0;
+
+    if (accounts & BR_WALLET_ACCOUNT_COINOMI_44) {
+        k44 = BRBIP32MasterPubKeyAccount(seed, seedLen, BIP44_PURPOSE);
+        if (memcmp(&k44, &none, sizeof(none)) == 0) ok = 0;
+    }
+    if (accounts & BR_WALLET_ACCOUNT_COINOMI_49) {
+        k49 = BRBIP32MasterPubKeyAccount(seed, seedLen, BIP49_PURPOSE);
+        if (memcmp(&k49, &none, sizeof(none)) == 0) ok = 0;
+    }
+    if (! ok) return 0;
+    if (accounts & BR_WALLET_ACCOUNT_COINOMI_44) *bip44 = k44;
+    if (accounts & BR_WALLET_ACCOUNT_COINOMI_49) *bip49 = k49;
+    return 1;
 }
 
 #ifdef __cplusplus

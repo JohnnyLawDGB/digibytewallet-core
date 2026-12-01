@@ -192,7 +192,9 @@ void BRWalletSetCallbacks(BRWallet *wallet, void *info,
 // returns the number addresses written to addrs
 size_t BRWalletUnusedAddrs(BRWallet *wallet, BRAddress addrs[], uint32_t gapLimit, int internal, int scriptType);
 
-// returns the first unused external address
+// returns the first unused external address of the wallet's own trees. useSegwit is the script type:
+// 0 = P2PKH, 1 = P2WPKH, 2 = P2TR. Any other value returns BR_ADDRESS_NONE (the empty address): in
+// particular 3 and 4, the account trees' types, which BRWalletUnusedAddrs accepts and this never does.
 BRAddress BRWalletReceiveAddress(BRWallet *wallet, int useSegwit);
 
 // returns the first unused internal address

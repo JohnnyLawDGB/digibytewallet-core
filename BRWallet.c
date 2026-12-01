@@ -904,7 +904,6 @@ void BRWalletSetTaprootKey(BRWallet *wallet, BRMasterPubKey taprootMpk)
 void BRWalletSetAccountKeys(BRWallet *wallet, uint32_t accounts, const BRMasterPubKey *bip44,
                             const BRMasterPubKey *bip49)
 {
-    const BRMasterPubKey none = BR_MASTER_PUBKEY_NONE;   // automatic: the macro is a compound literal, not a constant for a static
     uint32_t add = 0;
 
     assert(wallet != NULL);
@@ -913,14 +912,16 @@ void BRWalletSetAccountKeys(BRWallet *wallet, uint32_t accounts, const BRMasterP
     pthread_mutex_lock(&wallet->lock);
 
     // Only a tree that is not installed yet, and only with a real key: deriving over a zeroed key
-    // trips the assert in BRBIP32PubKey. An installed tree keeps its key whatever is passed.
+    // trips the assert in BRBIP32PubKey. "No key" is read from the key's content, so an empty key
+    // with anything in the struct's padding is still no key. An installed tree keeps its key
+    // whatever is passed.
     if ((accounts & BR_WALLET_ACCOUNT_COINOMI_44) && ! (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_44) &&
-        bip44 && memcmp(bip44, &none, sizeof(none)) != 0) {
+        ! BRMasterPubKeyIsNone(bip44)) {
         wallet->account44PubKey = *bip44;
         add |= BR_WALLET_ACCOUNT_COINOMI_44;
     }
     if ((accounts & BR_WALLET_ACCOUNT_COINOMI_49) && ! (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_49) &&
-        bip49 && memcmp(bip49, &none, sizeof(none)) != 0) {
+        ! BRMasterPubKeyIsNone(bip49)) {
         wallet->account49PubKey = *bip49;
         add |= BR_WALLET_ACCOUNT_COINOMI_49;
     }
@@ -1575,7 +1576,14 @@ void BRWalletSetFeePerKb(BRWallet *wallet, uint64_t feePerKb)
 BRAddress BRWalletReceiveAddress(BRWallet *wallet, int useSegwitAddress)
 {
     BRAddress addr = BR_ADDRESS_NONE;
-    
+
+#ifndef ACCOUNT_RECEIVE_UNCLAMPED_UNFIXED
+    // Receive hands out the wallet's own trees only: script types 0, 1 and 2. BRWalletUnusedAddrs
+    // also knows types 3 and 4, the account trees, and this wallet must never ask to be paid on
+    // one: a wallet later opened without the tree would not see the coin. Any other value,
+    // 3 and 4 included, gets BR_ADDRESS_NONE (the empty address), on every wallet.
+    if (useSegwitAddress < 0 || useSegwitAddress > 2) return addr;
+#endif
     BRWalletUnusedAddrs(wallet, &addr, 1, 0, useSegwitAddress);
     return addr;
 }

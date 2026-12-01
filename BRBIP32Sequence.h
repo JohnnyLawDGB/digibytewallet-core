@@ -78,6 +78,19 @@ typedef struct {
 #define BR_MASTER_PUBKEY_NONE ((BRMasterPubKey) { 0, UINT256_ZERO, \
     { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } })
 
+// True when mpk holds no key. Decided on the key's CONTENT (all 33 public-key bytes zero; a real
+// compressed key starts 0x02 or 0x03), never by memcmp over the struct: BRMasterPubKey has padding
+// bytes, and a caller's empty key with anything in them would compare unequal to
+// BR_MASTER_PUBKEY_NONE and pass as a real key.
+static inline int BRMasterPubKeyIsNone(const BRMasterPubKey *mpk)
+{
+    uint8_t any = 0;
+
+    if (! mpk) return 1;
+    for (size_t i = 0; i < sizeof(mpk->pubKey); i++) any |= mpk->pubKey[i];
+    return any == 0;
+}
+
 // returns the master public key for the default BIP32 wallet layout - derivation path N(m/0H)
 BRMasterPubKey BRBIP32MasterPubKey(const void *seed, size_t seedLen);
 

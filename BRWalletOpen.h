@@ -134,11 +134,11 @@ static inline int BRWalletAccountKeysFromSeed(const void *seed, size_t seedLen, 
 
     if (accounts & BR_WALLET_ACCOUNT_COINOMI_44) {
         k44 = BRBIP32MasterPubKeyAccount(seed, seedLen, BIP44_PURPOSE);
-        if (memcmp(&k44, &none, sizeof(none)) == 0) ok = 0;
+        if (BRMasterPubKeyIsNone(&k44)) ok = 0;
     }
     if (accounts & BR_WALLET_ACCOUNT_COINOMI_49) {
         k49 = BRBIP32MasterPubKeyAccount(seed, seedLen, BIP49_PURPOSE);
-        if (memcmp(&k49, &none, sizeof(none)) == 0) ok = 0;
+        if (BRMasterPubKeyIsNone(&k49)) ok = 0;
     }
     if (! ok) return 0;
     if (accounts & BR_WALLET_ACCOUNT_COINOMI_44) *bip44 = k44;
@@ -167,17 +167,17 @@ static inline BRWallet *BRWalletOpenWithAccounts(BRTransaction *transactions[], 
                                                  BRWalletMasterKeys trees, uint32_t accounts,
                                                  const BRMasterPubKey *bip44, const BRMasterPubKey *bip49)
 {
-    BRMasterPubKey none = BR_MASTER_PUBKEY_NONE;
     BRWallet *wallet;
 
+    // "no key" is read from the key's content (BRMasterPubKeyIsNone), not by comparing the struct
     if (accounts & ~BR_WALLET_ACCOUNTS_ALL) return NULL;
-    if ((accounts & BR_WALLET_ACCOUNT_COINOMI_44) && (! bip44 || memcmp(bip44, &none, sizeof(none)) == 0)) return NULL;
-    if ((accounts & BR_WALLET_ACCOUNT_COINOMI_49) && (! bip49 || memcmp(bip49, &none, sizeof(none)) == 0)) return NULL;
+    if ((accounts & BR_WALLET_ACCOUNT_COINOMI_44) && BRMasterPubKeyIsNone(bip44)) return NULL;
+    if ((accounts & BR_WALLET_ACCOUNT_COINOMI_49) && BRMasterPubKeyIsNone(bip49)) return NULL;
 #ifdef ACCOUNT_OFF_INSTALLS_CHAINS_UNFIXED
     // Comparison arm only (account_trees_kat); never defined in a production build: a caller that
     // asked for no account tree gets every tree it happened to pass a key for.
-    if (bip44 && memcmp(bip44, &none, sizeof(none)) != 0) accounts |= BR_WALLET_ACCOUNT_COINOMI_44;
-    if (bip49 && memcmp(bip49, &none, sizeof(none)) != 0) accounts |= BR_WALLET_ACCOUNT_COINOMI_49;
+    if (! BRMasterPubKeyIsNone(bip44)) accounts |= BR_WALLET_ACCOUNT_COINOMI_44;
+    if (! BRMasterPubKeyIsNone(bip49)) accounts |= BR_WALLET_ACCOUNT_COINOMI_49;
 #endif
 
     wallet = BRWalletOpenWithKeys(transactions, txCount, trees);

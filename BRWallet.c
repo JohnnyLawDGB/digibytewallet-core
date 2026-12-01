@@ -1432,6 +1432,19 @@ static int _BRWalletWatchedTailEmitsLocked(BRWallet *wallet, size_t i)
 #endif
 }
 
+// How many chains _BRWalletCollectAddrsLocked can list: four BIP84, four legacy, two Taproot and
+// the four account chains (two per account tree).
+#ifdef ACCOUNT_COLLECT_TEN_SLOTS_UNFIXED
+// Comparison arm only (account_trees_kat, under the address sanitizer); never defined in a
+// production build. The earlier bound, with no compile-time check.
+#define WALLET_CHAIN_SLOTS 10
+#define WALLET_CHAIN_SLOTS_HOLD(n)
+#else
+#define WALLET_CHAIN_SLOTS 14
+#define WALLET_CHAIN_SLOTS_HOLD(n) \
+    _Static_assert((n) <= WALLET_CHAIN_SLOTS, "_BRWalletCollectAddrsLocked lists more chains than its arrays hold")
+#endif
+
 // Enumerate every address chain in the canonical emission order:
 //   primary BIP84 (internal segwit, internal legacy, external segwit, external legacy),
 //   then the legacy m/0H chains, then the BIP86 taproot chains, then the explicitly-watched
@@ -1451,35 +1464,32 @@ static int _BRWalletWatchedTailEmitsLocked(BRWallet *wallet, size_t i)
 static size_t _BRWalletCollectAddrsLocked(BRWallet *wallet, BRAddress *out, size_t outCount,
                                           BRWalletAddrOrigins *origins)
 {
-    BRAddress *chains[10];
-    size_t counts[10];
+    // Every chain the wallet can list, in the canonical emission order, each with whether it is
+    // installed. chains[]/counts[] below hold the installed ones. The table is the one place a new
+    // chain is listed, and its length is checked against the slots at compile time: until 2026-12
+    // the two arrays were a literal 10, all ten in use, and an eleventh chain would have written
+    // past both.
+    const struct { BRAddress *chain; int on; } listed[] = {
+        { wallet->internalChainSegwit, 1 },
+        { wallet->internalChain, 1 },
+        { wallet->externalChainSegwit, 1 },
+        { wallet->externalChain, 1 },
+        { wallet->legacyInternalChainSegwit, wallet->hasLegacyKey },   // populated only by BRWalletNewDual
+        { wallet->legacyInternalChain, wallet->hasLegacyKey },
+        { wallet->legacyExternalChainSegwit, wallet->hasLegacyKey },
+        { wallet->legacyExternalChain, wallet->hasLegacyKey },
+        { wallet->taprootInternalChain, wallet->hasTaprootKey },       // populated only by BRWalletSetTaprootKey
+        { wallet->taprootExternalChain, wallet->hasTaprootKey },
+    };
+    WALLET_CHAIN_SLOTS_HOLD(sizeof(listed)/sizeof(*listed));
+    BRAddress *chains[WALLET_CHAIN_SLOTS];
+    size_t counts[WALLET_CHAIN_SLOTS];
     size_t nchains = 0, total = 0, derivedTotal = 0, watchedTotal = 0, c, i;
 
-    chains[nchains] = wallet->internalChainSegwit;
-    counts[nchains++] = array_count(wallet->internalChainSegwit);
-    chains[nchains] = wallet->internalChain;
-    counts[nchains++] = array_count(wallet->internalChain);
-    chains[nchains] = wallet->externalChainSegwit;
-    counts[nchains++] = array_count(wallet->externalChainSegwit);
-    chains[nchains] = wallet->externalChain;
-    counts[nchains++] = array_count(wallet->externalChain);
-
-    if (wallet->hasLegacyKey) { // populated only by BRWalletNewDual
-        chains[nchains] = wallet->legacyInternalChainSegwit;
-        counts[nchains++] = array_count(wallet->legacyInternalChainSegwit);
-        chains[nchains] = wallet->legacyInternalChain;
-        counts[nchains++] = array_count(wallet->legacyInternalChain);
-        chains[nchains] = wallet->legacyExternalChainSegwit;
-        counts[nchains++] = array_count(wallet->legacyExternalChainSegwit);
-        chains[nchains] = wallet->legacyExternalChain;
-        counts[nchains++] = array_count(wallet->legacyExternalChain);
-    }
-
-    if (wallet->hasTaprootKey) { // populated only by BRWalletSetTaprootKey
-        chains[nchains] = wallet->taprootInternalChain;
-        counts[nchains++] = array_count(wallet->taprootInternalChain);
-        chains[nchains] = wallet->taprootExternalChain;
-        counts[nchains++] = array_count(wallet->taprootExternalChain);
+    for (c = 0; c < sizeof(listed)/sizeof(*listed); c++) {
+        if (! listed[c].on) continue;
+        chains[nchains] = listed[c].chain;
+        counts[nchains++] = array_count(listed[c].chain);
     }
 
     // everything enumerated so far is derived (and signable); the watched tail follows

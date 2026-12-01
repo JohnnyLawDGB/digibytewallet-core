@@ -146,6 +146,45 @@ static inline int BRWalletAccountKeysFromSeed(const void *seed, size_t seedLen, 
     return 1;
 }
 
+// Opens a wallet over the three trees of BR_WALLET_OPEN_TREES plus the account trees named in
+// `accounts`. bip44 and bip49 are the account master public keys (BRWalletAccountKeysFromSeed); the
+// key of a tree that is not named may be NULL.
+//
+// A CALLER WITH NO ACCOUNT TREE CALLS BRWalletOpenWithKeys, NOT THIS WITH 0. Passing 0 here gives
+// the same wallet (it is BRWalletOpenWithKeys and nothing else), but the plain call cannot be got
+// wrong and is the path every wallet took before account trees existed.
+//
+// Order is load-bearing and follows the Taproot precedent: the three-tree wallet is opened and its
+// saved transactions loaded first, then BRWalletSetAccountKeys installs the account chains and
+// re-runs the balance, so saved transactions that pay account addresses are credited.
+//
+// transactions/txCount and ownership: exactly as for BRWalletOpenWithKeys.
+//
+// Returns NULL, having kept no record, for a bit outside BR_WALLET_ACCOUNTS_ALL or a named tree
+// whose key is NULL or BR_MASTER_PUBKEY_NONE: a wallet that silently lacked a tree the caller asked
+// for would show a balance with coins missing. Otherwise NULL only if allocation fails.
+static inline BRWallet *BRWalletOpenWithAccounts(BRTransaction *transactions[], size_t txCount,
+                                                 BRWalletMasterKeys trees, uint32_t accounts,
+                                                 const BRMasterPubKey *bip44, const BRMasterPubKey *bip49)
+{
+    BRMasterPubKey none = BR_MASTER_PUBKEY_NONE;
+    BRWallet *wallet;
+
+    if (accounts & ~BR_WALLET_ACCOUNTS_ALL) return NULL;
+    if ((accounts & BR_WALLET_ACCOUNT_COINOMI_44) && (! bip44 || memcmp(bip44, &none, sizeof(none)) == 0)) return NULL;
+    if ((accounts & BR_WALLET_ACCOUNT_COINOMI_49) && (! bip49 || memcmp(bip49, &none, sizeof(none)) == 0)) return NULL;
+#ifdef ACCOUNT_OFF_INSTALLS_CHAINS_UNFIXED
+    // Comparison arm only (account_trees_kat); never defined in a production build: a caller that
+    // asked for no account tree gets every tree it happened to pass a key for.
+    if (bip44 && memcmp(bip44, &none, sizeof(none)) != 0) accounts |= BR_WALLET_ACCOUNT_COINOMI_44;
+    if (bip49 && memcmp(bip49, &none, sizeof(none)) != 0) accounts |= BR_WALLET_ACCOUNT_COINOMI_49;
+#endif
+
+    wallet = BRWalletOpenWithKeys(transactions, txCount, trees);
+    if (wallet && accounts != 0) BRWalletSetAccountKeys(wallet, accounts, bip44, bip49);
+    return wallet;
+}
+
 #ifdef __cplusplus
 }
 #endif

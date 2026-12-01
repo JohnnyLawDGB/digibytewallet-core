@@ -1241,6 +1241,12 @@ static void _BRPeerManagerPregenAddrWindow(BRPeerManager *manager)
     BRWalletUnusedAddrs(manager->wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL + 100, 1, 0);
     BRWalletUnusedAddrs(manager->wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL + 100, 0, 2);
     BRWalletUnusedAddrs(manager->wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL + 100, 1, 2);
+    // The account trees (script types 3 and 4), at their own window: no "+100", because this
+    // wallet never hands out an account address. No-ops for a tree that is not installed.
+    BRWalletUnusedAddrs(manager->wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT, 0, 3);
+    BRWalletUnusedAddrs(manager->wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT, 1, 3);
+    BRWalletUnusedAddrs(manager->wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT, 0, 4);
+    BRWalletUnusedAddrs(manager->wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT, 1, 4);
 }
 
 // Bloom filter loader + reload cluster (_BRPeerManagerLoadBloomFilter,

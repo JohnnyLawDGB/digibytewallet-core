@@ -95,6 +95,15 @@ struct BRWalletStruct {
     int hasTaprootKey;
     BRAddress *taprootExternalChain;
     BRAddress *taprootInternalChain;
+    // Account trees (BRWallet.h, BR_WALLET_ACCOUNT_*): m/44'/20'/0' as P2PKH and m/49'/20'/0' as
+    // P2SH-P2WPKH, for a seed first used in another wallet app. `accounts` holds the installed
+    // bits; 0 (never set by BRWalletNew) means no account tree, and then every chain below stays
+    // empty and no code path derives, lists or signs for one. One array per tree and direction:
+    // unlike BIP84, an account key is written in one encoding only.
+    uint32_t accounts;
+    BRMasterPubKey account44PubKey, account49PubKey;
+    BRAddress *account44ExternalChain, *account44InternalChain;
+    BRAddress *account49ExternalChain, *account49InternalChain;
     // Explicitly-watched addresses persisted independently of the derived chains
     // (every address ever shown on the Receive screen). Always included in the
     // BIP158 match set (BRWalletAllAddrs) and containment checks, so a receive to an
@@ -681,6 +690,10 @@ BRWallet *BRWalletNew(BRTransaction *transactions[], size_t txCount, BRMasterPub
     array_new(wallet->legacyInternalChainSegwit, 50);
     array_new(wallet->taprootExternalChain, 50);
     array_new(wallet->taprootInternalChain, 50);
+    array_new(wallet->account44ExternalChain, 50);
+    array_new(wallet->account44InternalChain, 50);
+    array_new(wallet->account49ExternalChain, 50);
+    array_new(wallet->account49InternalChain, 50);
     array_new(wallet->watchedAddrs, 16);
     wallet->hasTaprootKey = 0;
     array_new(wallet->balanceHist, txCount + 100);
@@ -885,6 +898,105 @@ void BRWalletSetTaprootKey(BRWallet *wallet, BRMasterPubKey taprootMpk)
     pthread_mutex_unlock(&wallet->lock);
 }
 
+// installs account trees; see BRWallet.h for the contract
+void BRWalletSetAccountKeys(BRWallet *wallet, uint32_t accounts, const BRMasterPubKey *bip44,
+                            const BRMasterPubKey *bip49)
+{
+    static const BRMasterPubKey none = BR_MASTER_PUBKEY_NONE;
+    uint32_t add = 0;
+
+    assert(wallet != NULL);
+    if (! wallet || (accounts & ~BR_WALLET_ACCOUNTS_ALL)) return;   // an unknown bit installs nothing at all
+
+    pthread_mutex_lock(&wallet->lock);
+
+    // Only a tree that is not installed yet, and only with a real key: deriving over a zeroed key
+    // trips the assert in BRBIP32PubKey. An installed tree keeps its key whatever is passed.
+    if ((accounts & BR_WALLET_ACCOUNT_COINOMI_44) && ! (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_44) &&
+        bip44 && memcmp(bip44, &none, sizeof(none)) != 0) {
+        wallet->account44PubKey = *bip44;
+        add |= BR_WALLET_ACCOUNT_COINOMI_44;
+    }
+    if ((accounts & BR_WALLET_ACCOUNT_COINOMI_49) && ! (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_49) &&
+        bip49 && memcmp(bip49, &none, sizeof(none)) != 0) {
+        wallet->account49PubKey = *bip49;
+        add |= BR_WALLET_ACCOUNT_COINOMI_49;
+    }
+    wallet->accounts |= add;
+
+    pthread_mutex_unlock(&wallet->lock);
+    if (! add) return;
+
+    // The windows. The same size here, at register time and in the peer manager's look-ahead:
+    // this wallet never hands out an account address, so there is no "+100 at open". Do NOT hold
+    // wallet->lock here: BRWalletUnusedAddrs takes it (non-recursive).
+    if (add & BR_WALLET_ACCOUNT_COINOMI_44) {
+        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT, 0, 3);
+        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT, 1, 3);
+    }
+    if (add & BR_WALLET_ACCOUNT_COINOMI_49) {
+        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT, 0, 4);
+        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT, 1, 4);
+    }
+
+    // Re-run the balance now that the account addresses are in allAddrs, for the reason
+    // BRWalletSetTaprootKey gives: the saved transactions were loaded, and the balance computed,
+    // while these chains were empty, so a saved output on an account address was not credited,
+    // and no later registration recomputes it (the tx is already in allTx).
+    pthread_mutex_lock(&wallet->lock);
+    _BRWalletUpdateBalance(wallet);
+    pthread_mutex_unlock(&wallet->lock);
+}
+
+// the account trees installed, as BR_WALLET_ACCOUNT_* bits
+uint32_t BRWalletAccounts(BRWallet *wallet)
+{
+    uint32_t accounts;
+
+    assert(wallet != NULL);
+    if (! wallet) return 0;
+    pthread_mutex_lock(&wallet->lock);
+    accounts = wallet->accounts;
+    pthread_mutex_unlock(&wallet->lock);
+    return accounts;
+}
+
+// Is addr on one of the account chains? Caller holds wallet->lock.
+static int _BRWalletAddrOnAccountChainLocked(BRWallet *wallet, const char *addr)
+{
+    BRAddress *const chains[] = { wallet->account44ExternalChain, wallet->account44InternalChain,
+                                  wallet->account49ExternalChain, wallet->account49InternalChain };
+
+    for (size_t c = 0; c < sizeof(chains)/sizeof(*chains); c++) {
+        for (size_t j = 0; j < array_count(chains[c]); j++) {
+            if (BRAddressEq(addr, &chains[c][j])) return 1;
+        }
+    }
+    return 0;
+}
+
+// satoshis of the plain coins (the ones BRWalletBalance counts) that sit on account addresses
+uint64_t BRWalletAccountsBalance(BRWallet *wallet)
+{
+    uint64_t balance = 0;
+
+    assert(wallet != NULL);
+    if (! wallet) return 0;
+    pthread_mutex_lock(&wallet->lock);
+
+    for (size_t i = 0; wallet->accounts != 0 && i < array_count(wallet->utxos); i++) {
+        BRTransaction *tx = BRSetGet(wallet->allTx, &wallet->utxos[i].hash);
+
+        if (! tx || wallet->utxos[i].n >= tx->outCount) continue;
+        if (_BRWalletAddrOnAccountChainLocked(wallet, tx->outputs[wallet->utxos[i].n].address)) {
+            balance = _BRMoneyAdd(balance, tx->outputs[wallet->utxos[i].n].amount);
+        }
+    }
+
+    pthread_mutex_unlock(&wallet->lock);
+    return balance;
+}
+
 // returns non-zero if any UTXO in the wallet belongs to the legacy key chains (old m/0H addresses)
 int BRWalletHasLegacyFunds(BRWallet *wallet)
 {
@@ -948,14 +1060,15 @@ void BRWalletSetCallbacks(BRWallet *wallet, void *info,
 // returns the number addresses written to addrs
 size_t BRWalletUnusedAddrs(BRWallet *wallet, BRAddress addrs[], uint32_t gapLimit, int internal, int scriptType)
 {
-    // scriptType: 0 = P2PKH (legacy), 1 = P2WPKH (native segwit / BIP84), 2 = P2TR (taproot / BIP86)
+    // scriptType: 0 = P2PKH (legacy), 1 = P2WPKH (native segwit / BIP84), 2 = P2TR (taproot / BIP86),
+    //             3 = the BIP44 account tree as P2PKH, 4 = the BIP49 account tree as P2SH-P2WPKH
     BRAddress *addrChain;
     size_t i, j = 0, count, startCount;
     uint32_t chain = (internal) ? SEQUENCE_INTERNAL_CHAIN : SEQUENCE_EXTERNAL_CHAIN;
 
     assert(wallet != NULL);
     assert(gapLimit > 0);
-    assert(scriptType == 0 || scriptType == 1 || scriptType == 2);
+    assert(scriptType >= 0 && scriptType <= 4);
     pthread_mutex_lock(&wallet->lock);
 
     // No BIP86 key installed → there is no taproot chain to walk. Return early
@@ -968,7 +1081,21 @@ size_t BRWalletUnusedAddrs(BRWallet *wallet, BRAddress addrs[], uint32_t gapLimi
         return 0;
     }
 
-    if (scriptType == 2) {
+    // The same for an account tree that is not installed: nothing is derived and 0 comes back, so
+    // a caller may ask for types 3 and 4 on any wallet. Also the answer for a type outside 0..4
+    // where the assert above is compiled out.
+    if ((scriptType == 3 && ! (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_44)) ||
+        (scriptType == 4 && ! (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_49)) ||
+        scriptType < 0 || scriptType > 4) {
+        pthread_mutex_unlock(&wallet->lock);
+        return 0;
+    }
+
+    if (scriptType == 4) {
+        addrChain = (internal) ? wallet->account49InternalChain : wallet->account49ExternalChain;
+    } else if (scriptType == 3) {
+        addrChain = (internal) ? wallet->account44InternalChain : wallet->account44ExternalChain;
+    } else if (scriptType == 2) {
         addrChain = (internal) ? wallet->taprootInternalChain : wallet->taprootExternalChain;
     } else if (scriptType == 1) {
         addrChain = (internal) ? wallet->internalChainSegwit : wallet->externalChainSegwit;
@@ -990,7 +1117,11 @@ size_t BRWalletUnusedAddrs(BRWallet *wallet, BRAddress addrs[], uint32_t gapLimi
         
         // Taproot MUST derive over the m/86' taprootPubKey — deriving P2TR over the
         // m/84' masterPubKey would yield unrecoverable (fund-loss) addresses.
+        // An account chain MUST derive over its own account key, for the same reason.
         BRMasterPubKey mpk = (scriptType == 2) ? wallet->taprootPubKey : wallet->masterPubKey;
+
+        if (scriptType == 3) mpk = wallet->account44PubKey;
+        if (scriptType == 4) mpk = wallet->account49PubKey;
 
         // Generate the pubkey from seed and write it into pubKey
         uint8_t pubKey[BRBIP32PubKey(NULL, 0, mpk, chain, count)];
@@ -999,7 +1130,15 @@ size_t BRWalletUnusedAddrs(BRWallet *wallet, BRAddress addrs[], uint32_t gapLimi
         // Convert pubKey to internal format
         if (! BRKeySetPubKey(&key, pubKey, len)) break;
 
-        if (scriptType == 2) {
+        if (scriptType == 4) {
+            // Generate the P2SH-P2WPKH (BIP49), in the form an output's address is read in on this network
+            if (!BRKeyP2SHSegwitAddress(&key, address.s, sizeof(address)) ||
+                BRAddressEq(&address, &BR_ADDRESS_NONE)) break;
+        } else if (scriptType == 3) {
+            // Generate the P2PKH of the BIP44 account key
+            if (!BRKeyAddress(&key, address.s, sizeof(address)) ||
+                BRAddressEq(&address, &BR_ADDRESS_NONE)) break;
+        } else if (scriptType == 2) {
             // Generate the P2TR (taproot, dgb1p...)
             if (!BRKeyTaprootAddress(&key, address.s, sizeof(address)) ||
                 BRAddressEq(&address, &BR_ADDRESS_NONE)) break;
@@ -1014,6 +1153,11 @@ size_t BRWalletUnusedAddrs(BRWallet *wallet, BRAddress addrs[], uint32_t gapLimi
         }
         
         array_add(addrChain, address);
+#ifdef ACCOUNT_KEYS_NO_ADDRGEN_BUMP_UNFIXED
+        // Comparison arm only (account_trees_kat); never defined in a production build: an account
+        // chain grows without the stamp moving, so a cache keyed on it goes on serving the old set.
+        if (scriptType < 3)
+#endif
         wallet->addrGen = _brNextAddrGen();   // enumerated address set changed
         count++;
         
@@ -1030,14 +1174,22 @@ size_t BRWalletUnusedAddrs(BRWallet *wallet, BRAddress addrs[], uint32_t gapLimi
     // was addrChain moved to a new memory location?
     if (addrChain == (internal ? wallet->internalChain : wallet->externalChain) ||
         addrChain == (internal ? wallet->internalChainSegwit : wallet->externalChainSegwit) ||
-        addrChain == (internal ? wallet->taprootInternalChain : wallet->taprootExternalChain)) {
+        addrChain == (internal ? wallet->taprootInternalChain : wallet->taprootExternalChain) ||
+        addrChain == (internal ? wallet->account44InternalChain : wallet->account44ExternalChain) ||
+        addrChain == (internal ? wallet->account49InternalChain : wallet->account49ExternalChain)) {
         for (i = startCount; i < count; i++) {
             BRSetAdd(wallet->allAddrs, &addrChain[i]);
         }
     }
     else {
         // Reassign the addressChain, if it got reallocated
-        if (scriptType == 2) {
+        if (scriptType == 4) {
+            if (internal) wallet->account49InternalChain = addrChain;
+            if (! internal) wallet->account49ExternalChain = addrChain;
+        } else if (scriptType == 3) {
+            if (internal) wallet->account44InternalChain = addrChain;
+            if (! internal) wallet->account44ExternalChain = addrChain;
+        } else if (scriptType == 2) {
             if (internal) wallet->taprootInternalChain = addrChain;
             if (! internal) wallet->taprootExternalChain = addrChain;
         } else if (scriptType == 1) {
@@ -1093,6 +1245,27 @@ size_t BRWalletUnusedAddrs(BRWallet *wallet, BRAddress addrs[], uint32_t gapLimi
         for (i = array_count(wallet->taprootExternalChain); i > 0; i--) {
             BRSetAdd(wallet->allAddrs, &wallet->taprootExternalChain[i - 1]);
         }
+
+#ifndef ACCOUNT_CHAINS_NOT_IN_ALLADDRS_UNFIXED
+        // Account chains (empty until their tree is installed). Left out here, as the legacy
+        // chains once were, they would drop out of allAddrs the first time ANY chain's array
+        // moved, and every coin on them would leave the balance.
+        for (i = array_count(wallet->account44InternalChain); i > 0; i--) {
+            BRSetAdd(wallet->allAddrs, &wallet->account44InternalChain[i - 1]);
+        }
+
+        for (i = array_count(wallet->account44ExternalChain); i > 0; i--) {
+            BRSetAdd(wallet->allAddrs, &wallet->account44ExternalChain[i - 1]);
+        }
+
+        for (i = array_count(wallet->account49InternalChain); i > 0; i--) {
+            BRSetAdd(wallet->allAddrs, &wallet->account49InternalChain[i - 1]);
+        }
+
+        for (i = array_count(wallet->account49ExternalChain); i > 0; i--) {
+            BRSetAdd(wallet->allAddrs, &wallet->account49ExternalChain[i - 1]);
+        }
+#endif
     }
 
     pthread_mutex_unlock(&wallet->lock);
@@ -1447,8 +1620,9 @@ static int _BRWalletWatchedTailEmitsLocked(BRWallet *wallet, size_t i)
 
 // Enumerate every address chain in the canonical emission order:
 //   primary BIP84 (internal segwit, internal legacy, external segwit, external legacy),
-//   then the legacy m/0H chains, then the BIP86 taproot chains, then the explicitly-watched
-//   tail. The taproot chains are the SOLE source of P2TR (and therefore DigiDollar) filter
+//   then the legacy m/0H chains, then the BIP86 taproot chains, then the account chains of the
+//   trees that are installed (BIP44 internal, external; BIP49 internal, external), then the
+//   explicitly-watched tail. The taproot chains are the SOLE source of P2TR (and therefore DigiDollar) filter
 //   elements, so they MUST be enumerated or a received P2TR is never watched/credited.
 //
 // Every address appears once: the watched tail holds only the pins that are not derived
@@ -1480,6 +1654,11 @@ static size_t _BRWalletCollectAddrsLocked(BRWallet *wallet, BRAddress *out, size
         { wallet->legacyExternalChain, wallet->hasLegacyKey },
         { wallet->taprootInternalChain, wallet->hasTaprootKey },       // populated only by BRWalletSetTaprootKey
         { wallet->taprootExternalChain, wallet->hasTaprootKey },
+        // account trees, after everything a wallet without them lists: populated only by BRWalletSetAccountKeys
+        { wallet->account44InternalChain, (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_44) != 0 },
+        { wallet->account44ExternalChain, (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_44) != 0 },
+        { wallet->account49InternalChain, (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_49) != 0 },
+        { wallet->account49ExternalChain, (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_49) != 0 },
     };
     WALLET_CHAIN_SLOTS_HOLD(sizeof(listed)/sizeof(*listed));
     BRAddress *chains[WALLET_CHAIN_SLOTS];
@@ -1651,7 +1830,8 @@ static int _BRWalletResolveWatchedToDerived(BRWallet *wallet, const char *addr)
     if (derived) return 1;   // the common case: it was handed out by BRWalletUnusedAddrs
 
     for (uint32_t span = 50; span <= WATCH_RESOLVE_MAX_SPAN; span += 50) {
-        for (int scriptType = 0; scriptType <= 2; scriptType++) {
+        // types 3 and 4 are the account trees: a no-op for one that is not installed
+        for (int scriptType = 0; scriptType <= 4; scriptType++) {
             for (int internal = 0; internal <= 1; internal++)
                 BRWalletUnusedAddrs(wallet, NULL, span, internal, scriptType);
         }
@@ -2779,6 +2959,20 @@ static int _BRWalletRegisterTx(BRWallet *wallet, BRTransaction *tx, int checkInp
             BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL, 0, 2);
             BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL, 1, 2);
         }
+#ifndef ACCOUNT_WINDOW_NOT_EXTENDED_UNFIXED
+        // The account trees walk forward too, or their window would freeze where it was installed
+        // (the legacy m/0H tree's fixed window is the shape NOT to copy): the other wallet app may
+        // pay any address up to its own gap past the last used one. Skipped whole for a wallet
+        // with no account tree.
+        if (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_44) {
+            BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT, 0, 3);
+            BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT, 1, 3);
+        }
+        if (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_49) {
+            BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT, 0, 4);
+            BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT, 1, 4);
+        }
+#endif
         // ⚠️ KNOWN HAZARD — lock-release-then-use, SAME CLASS as the saveBlocks race
         // (fixed in seq/saveblocks-serialize-under-lock / the 2026-07-26 spec). wallet->lock
         // was released at :1610, yet these callbacks are handed the LIVE `tx` pointer — owned
@@ -3831,6 +4025,10 @@ void BRWalletFree(BRWallet *wallet)
     array_free(wallet->legacyInternalChainSegwit);
     array_free(wallet->taprootExternalChain);
     array_free(wallet->taprootInternalChain);
+    array_free(wallet->account44ExternalChain);
+    array_free(wallet->account44InternalChain);
+    array_free(wallet->account49ExternalChain);
+    array_free(wallet->account49InternalChain);
     array_free(wallet->watchedAddrs);
     array_free(wallet->balanceHist);
 

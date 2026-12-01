@@ -123,6 +123,50 @@ int BRWalletHasLegacyFunds(BRWallet *wallet);
 // BIP84 masterPubKey — deriving P2TR over the m/84' key would produce unrecoverable addresses.
 void BRWalletSetTaprootKey(BRWallet *wallet, BRMasterPubKey taprootMpk);
 
+// ACCOUNT TREES. Two optional key trees beside the three every wallet has, for a seed first used in
+// another wallet app: the paths those apps keep coins on. Both are standard BIP32 under
+// "Bitcoin seed", each with an external (receive, chain 0) and an internal (change, chain 1) chain:
+//
+//   BR_WALLET_ACCOUNT_COINOMI_44   m/44'/20'/0'   P2PKH         ("D…" addresses)
+//   BR_WALLET_ACCOUNT_COINOMI_49   m/49'/20'/0'   P2SH-P2WPKH   ("S…" addresses)
+//
+// The names say Coinomi because that is where the work began; Ledger, Trezor and Securus use the
+// same two paths. A wallet has none unless a caller installs them (BRWalletOpen.h,
+// BRWalletOpenWithAccounts); a wallet without them derives, watches and signs exactly as before
+// these existed.
+#define BR_WALLET_ACCOUNT_COINOMI_44  0x1u
+#define BR_WALLET_ACCOUNT_COINOMI_49  0x2u
+#define BR_WALLET_ACCOUNTS_ALL        (BR_WALLET_ACCOUNT_COINOMI_44 | BR_WALLET_ACCOUNT_COINOMI_49)
+
+// Installs the account trees named in `accounts`, each from its master public key (bip44 =
+// N(m/44'/20'/0'), bip49 = N(m/49'/20'/0'); BRWalletAccountKeysFromSeed in BRWalletOpen.h derives
+// them). For each tree installed it generates the window (SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT
+// receive and SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT change addresses past the last used one) and then
+// re-runs the balance, so saved transactions that pay account addresses are credited. From then on
+// the tree's coins are counted, selected, signed (BRWalletSignTransaction) and watched like any other.
+//
+// Add-only: a tree already installed stays, with the key it was installed with, whatever is passed;
+// calling again with the same bits changes nothing. There is no way to remove a tree. A bit outside
+// BR_WALLET_ACCOUNTS_ALL installs nothing at all; a named tree whose key is NULL or
+// BR_MASTER_PUBKEY_NONE is not installed. Read BRWalletAccounts() for what the wallet has.
+//
+// Call it as BRWalletSetTaprootKey is called: right after the wallet is created, before it is
+// shared with another thread or a peer manager. A tree installed later is not matched against
+// blocks already scanned. FUND-SAFETY: the keys MUST come from the wallet's own seed; coins credited
+// on a tree of another seed cannot be signed.
+//
+// This wallet never pays to an account address: change stays on the BIP84 internal chain and
+// BRWalletReceiveAddress hands out script types 0, 1 and 2 only.
+void BRWalletSetAccountKeys(BRWallet *wallet, uint32_t accounts, const BRMasterPubKey *bip44,
+                            const BRMasterPubKey *bip49);
+
+// The account trees installed, as BR_WALLET_ACCOUNT_* bits (0: none).
+uint32_t BRWalletAccounts(BRWallet *wallet);
+
+// Satoshis on account addresses: the part of BRWalletBalance() that sits on the installed account
+// chains. For display only ("still on older addresses"). 0 for a wallet with no account tree.
+uint64_t BRWalletAccountsBalance(BRWallet *wallet);
+
 // not thread-safe, set callbacks once after BRWalletNew(), before calling other BRWallet functions
 // info is a void pointer that will be passed along with each callback call
 // void balanceChanged(void *, uint64_t) - called when the wallet balance changes
@@ -143,10 +187,14 @@ void BRWalletSetCallbacks(BRWallet *wallet, void *info,
 // the internal chain is used for change addresses and the external chain for receive addresses
 // addrs may be NULL to only generate addresses for BRWalletContainsAddress()
 // scriptType selects the address encoding: 0 = P2PKH, 1 = P2WPKH (native segwit), 2 = P2TR (taproot)
+// (all three over the wallet's own trees), 3 = the BIP44 account tree as P2PKH, 4 = the BIP49 account
+// tree as P2SH-P2WPKH. Types 2, 3 and 4 return 0 and derive nothing while their tree is not installed.
 // returns the number addresses written to addrs
 size_t BRWalletUnusedAddrs(BRWallet *wallet, BRAddress addrs[], uint32_t gapLimit, int internal, int scriptType);
 
-// returns the first unused external address
+// returns the first unused external address of the wallet's own trees. useSegwit is the script type:
+// 0 = P2PKH, 1 = P2WPKH, 2 = P2TR. Any other value returns BR_ADDRESS_NONE (the empty address): in
+// particular 3 and 4, the account trees' types, which BRWalletUnusedAddrs accepts and this never does.
 BRAddress BRWalletReceiveAddress(BRWallet *wallet, int useSegwit);
 
 // returns the first unused internal address

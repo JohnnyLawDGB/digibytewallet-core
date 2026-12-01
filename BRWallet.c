@@ -904,7 +904,7 @@ void BRWalletSetTaprootKey(BRWallet *wallet, BRMasterPubKey taprootMpk)
 void BRWalletSetAccountKeys(BRWallet *wallet, uint32_t accounts, const BRMasterPubKey *bip44,
                             const BRMasterPubKey *bip49)
 {
-    static const BRMasterPubKey none = BR_MASTER_PUBKEY_NONE;
+    const BRMasterPubKey none = BR_MASTER_PUBKEY_NONE;   // automatic: the macro is a compound literal, not a constant for a static
     uint32_t add = 0;
 
     assert(wallet != NULL);

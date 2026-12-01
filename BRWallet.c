@@ -690,10 +690,12 @@ BRWallet *BRWalletNew(BRTransaction *transactions[], size_t txCount, BRMasterPub
     array_new(wallet->legacyInternalChainSegwit, 50);
     array_new(wallet->taprootExternalChain, 50);
     array_new(wallet->taprootInternalChain, 50);
-    array_new(wallet->account44ExternalChain, 50);
-    array_new(wallet->account44InternalChain, 50);
-    array_new(wallet->account49ExternalChain, 50);
-    array_new(wallet->account49InternalChain, 50);
+    // Twice the account window: a tree's whole window is installed at once, so this holds it and
+    // the first uses that follow without moving the array (a move rebuilds all of allAddrs).
+    array_new(wallet->account44ExternalChain, 2*SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT);
+    array_new(wallet->account44InternalChain, 2*SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT);
+    array_new(wallet->account49ExternalChain, 2*SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT);
+    array_new(wallet->account49InternalChain, 2*SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT);
     array_new(wallet->watchedAddrs, 16);
     wallet->hasTaprootKey = 0;
     array_new(wallet->balanceHist, txCount + 100);
@@ -2553,6 +2555,12 @@ int BRWalletSignTransaction(BRWallet *wallet, BRTransaction *tx, int forkId, con
     // Taproot chain indices — use BRBIP32PrivKeyListBIP86 (m/86'/20'/0') for these
     uint32_t taprootInternalIdx[BR_VLA_LEN(tx->inCount)], taprootExternalIdx[BR_VLA_LEN(tx->inCount)];
     size_t taprootInternalCount = 0, taprootExternalCount = 0;
+    // Account-tree chain indices — use BRBIP32PrivKeyListAccount (m/44'/20'/0' and m/49'/20'/0').
+    // Filled only for a tree that is installed, so a wallet with none collects and derives nothing here.
+    uint32_t account44InternalIdx[BR_VLA_LEN(tx->inCount)], account44ExternalIdx[BR_VLA_LEN(tx->inCount)];
+    uint32_t account49InternalIdx[BR_VLA_LEN(tx->inCount)], account49ExternalIdx[BR_VLA_LEN(tx->inCount)];
+    size_t account44InternalCount = 0, account44ExternalCount = 0;
+    size_t account49InternalCount = 0, account49ExternalCount = 0;
     int r = 0;
 
     assert(wallet != NULL);
@@ -2618,12 +2626,44 @@ int BRWalletSignTransaction(BRWallet *wallet, BRTransaction *tx, int forkId, con
                     taprootExternalIdx[taprootExternalCount++] = j - 1;
             }
         }
+
+#ifndef ACCOUNT_SIGN_KEYS_MISSING_UNFIXED
+        // Account chains. A coin on one is credited and selected like any other (it is in allAddrs),
+        // so its key MUST be collected here: a chain without its key list is a balance that cannot
+        // be sent. P2PKH inputs match on the key hash and P2SH-P2WPKH inputs on the redeem-script
+        // hash, both in BRTransactionSign.
+        if (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_44) {
+            for (j = (uint32_t)array_count(wallet->account44InternalChain); j > 0; j--) {
+                if (BRAddressEq(tx->inputs[i].address, &wallet->account44InternalChain[j - 1]))
+                    account44InternalIdx[account44InternalCount++] = j - 1;
+            }
+
+            for (j = (uint32_t)array_count(wallet->account44ExternalChain); j > 0; j--) {
+                if (BRAddressEq(tx->inputs[i].address, &wallet->account44ExternalChain[j - 1]))
+                    account44ExternalIdx[account44ExternalCount++] = j - 1;
+            }
+        }
+
+        if (wallet->accounts & BR_WALLET_ACCOUNT_COINOMI_49) {
+            for (j = (uint32_t)array_count(wallet->account49InternalChain); j > 0; j--) {
+                if (BRAddressEq(tx->inputs[i].address, &wallet->account49InternalChain[j - 1]))
+                    account49InternalIdx[account49InternalCount++] = j - 1;
+            }
+
+            for (j = (uint32_t)array_count(wallet->account49ExternalChain); j > 0; j--) {
+                if (BRAddressEq(tx->inputs[i].address, &wallet->account49ExternalChain[j - 1]))
+                    account49ExternalIdx[account49ExternalCount++] = j - 1;
+            }
+        }
+#endif
     }
 
     pthread_mutex_unlock(&wallet->lock);
 
     size_t totalKeys = bip84InternalCount + bip84ExternalCount + legacyInternalCount + legacyExternalCount +
-                       taprootInternalCount + taprootExternalCount;
+                       taprootInternalCount + taprootExternalCount +
+                       account44InternalCount + account44ExternalCount +
+                       account49InternalCount + account49ExternalCount;
     BRKey keys[BR_VLA_LEN(totalKeys)];
 
     if (seed) {
@@ -2649,6 +2689,30 @@ int BRWalletSignTransaction(BRWallet *wallet, BRTransaction *tx, int forkId, con
         keyOff += taprootInternalCount;
         BRBIP32PrivKeyListBIP86(keys + keyOff, taprootExternalCount, seed, seedLen,
                                 SEQUENCE_EXTERNAL_CHAIN, taprootExternalIdx);
+        keyOff += taprootExternalCount;
+        // Account-tree keys, appended AFTER the six lists above, which keep their order: the key
+        // list of a wallet with no account tree is the list it always was. Each call is made only
+        // when it has a key to derive.
+        if (account44InternalCount > 0) {
+            BRBIP32PrivKeyListAccount(keys + keyOff, account44InternalCount, seed, seedLen, BIP44_PURPOSE,
+                                      SEQUENCE_INTERNAL_CHAIN, account44InternalIdx);
+            keyOff += account44InternalCount;
+        }
+        if (account44ExternalCount > 0) {
+            BRBIP32PrivKeyListAccount(keys + keyOff, account44ExternalCount, seed, seedLen, BIP44_PURPOSE,
+                                      SEQUENCE_EXTERNAL_CHAIN, account44ExternalIdx);
+            keyOff += account44ExternalCount;
+        }
+        if (account49InternalCount > 0) {
+            BRBIP32PrivKeyListAccount(keys + keyOff, account49InternalCount, seed, seedLen, BIP49_PURPOSE,
+                                      SEQUENCE_INTERNAL_CHAIN, account49InternalIdx);
+            keyOff += account49InternalCount;
+        }
+        if (account49ExternalCount > 0) {
+            BRBIP32PrivKeyListAccount(keys + keyOff, account49ExternalCount, seed, seedLen, BIP49_PURPOSE,
+                                      SEQUENCE_EXTERNAL_CHAIN, account49ExternalIdx);
+            keyOff += account49ExternalCount;
+        }
         // TODO: XXX wipe seed callback
         seed = NULL;
         if (tx) r = BRTransactionSign(tx, forkId, keys, totalKeys);

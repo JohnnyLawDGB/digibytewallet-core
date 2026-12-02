@@ -22,6 +22,9 @@
 //    - the output is not in the wallet's asset list (assetUtxos, which is not pruned of spends), is not an
 //      outpoint the asset layer registered, and no asset instruction of its own transaction names it;
 //    - the output is not a DigiDollar output and not held by the one-family rule;
+//    - the output is not the LAST output of a transaction that carries asset data: that is where DigiAssets puts
+//      the units no instruction assigns, and no instruction names it. This holds for every X, plain sends too,
+//      and is read from the funding transaction's own bytes, whatever the lists say;
 //    - when X is a DigiAsset or DigiDollar send (it carries asset data or the DigiDollar marker, or one of
 //      its inputs is a token output): the transaction that made the output carries no asset data and no
 //      DigiDollar marker at all. An output can hold asset units as implicit change, which the core knows
@@ -30,8 +33,15 @@
 //  Nothing here is keyed by key tree: an input on an account tree (BRWallet.h, BR_WALLET_ACCOUNT_*)
 //  qualifies and is signed by the same rules as any other.
 //
+//  IF THE NETWORK ALREADY HAS X, THE CANCEL IS FUTILE. Replacement is off on DigiByte: a node that accepted X
+//  refuses the cancel, X confirms and the cancel dies (it then pays no fee). The core does not refuse a cancel
+//  because peers relayed X back: it cannot know every mempool, and the wallet follows whichever confirms. The
+//  platform must say so before the user approves, and must not tell the user the payment was stopped until the
+//  cancel has confirmed.
+//
 //  THE CANCEL. Every qualifying input of X, in X's order, and ONE output to the wallet's first unused
-//  BIP84 change address. Its fee is the wallet's rate (BRWalletFeePerKb, never below the relay minimum)
+//  BIP84 change address. Its fee is the wallet's rate (BRWalletFeePerKb: the default unless connected peers'
+//  feefilters asked for more, in which case the default would not be relayed; never below the relay minimum)
 //  for its size, where each input counts its signed virtual size by script (P2WPKH 68, P2TR 58,
 //  P2SH-P2WPKH 91, P2PKH 148). What comes back must be above the dust line.
 //
@@ -67,7 +77,7 @@ typedef enum {
     BR_CANCEL_LATER_SEND_CONFIRMED,   // a send built on this one has a height, so this one is in a block too
     BR_CANCEL_NO_QUALIFYING_INPUT,    // no input of the send is a plain coin the cancel may spend
     BR_CANCEL_DUST,                   // what would come back is not above the dust line
-    BR_CANCEL_NOT_APPROVED,           // the fee or the amount is not the one the user approved
+    BR_CANCEL_NOT_APPROVED,           // the fee, the amount or the set of later sends is not the one the user approved
     BR_CANCEL_OUTPUT_NOT_OWN,         // the one output would not pay an address of this wallet
     BR_CANCEL_SIGN_FAILED,            // no seed, or a key could not be derived
     BR_CANCEL_RESERVED,               // another signed send holds one of the coins (the coin reservation)

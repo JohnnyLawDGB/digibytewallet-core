@@ -789,8 +789,9 @@ void BRPeerManagerRemoveTransaction(BRPeerManager *manager, UInt256 txHash);
 // inputs of that send, paid to one fresh change address of this wallet, and signs it with keys derived from
 // `seed`. It is the only signer outside the spend guard (BRSpendGate.h), and it does not ask the send gate.
 //
-// approvedFee and approvedAmount are what the user was shown (BRWalletCancelPlan): a cancel that would cost
-// or return anything else is refused. `platform` carries the coin reservation to use, the platform's word
+// approvedFee, approvedAmount and approvedLater (the txids of the sends built on txHash, which are cancelled
+// with it) are what the user was shown (BRWalletCancelPlan): a cancel that would cost or return anything
+// else, or take a different set of later sends with it, is refused (BR_CANCEL_NOT_APPROVED). `platform` carries the coin reservation to use, the platform's word
 // that asset detection completed, and an optional txid callback (BRCancelSend.h).
 //
 // Inside the one call:
@@ -808,7 +809,9 @@ void BRPeerManagerRemoveTransaction(BRPeerManager *manager, UInt256 txHash);
 //
 // BR_CANCEL_OK: *cancelOut is a copy of the signed cancel that the caller owns (to save, then to publish with
 // BRPeerManagerPublishTx); the wallet holds its own record of it, valid and without a height, and holds
-// neither the send nor anything built on it. Any other answer: *cancelOut is NULL, the wallet and the publish
+// neither the send nor anything built on it; when removedOut is given, *removedOut lists the txids that left
+// the wallet (malloc'd, the caller's to free; the later sends first, txHash last). Any other answer: *cancelOut
+// and *removedOut are NULL, the wallet and the publish
 // list are as they were, nothing signed is left, and the claim is released.
 //
 // manager == NULL (no peer manager is paired with the wallet) is refused with BR_CANCEL_NO_MANAGER.
@@ -819,8 +822,10 @@ void BRPeerManagerRemoveTransaction(BRPeerManager *manager, UInt256 txHash);
 //   - it never hands a publish entry an object the wallet holds: it registers through BRWalletRegisterOwnSend
 //     and publishes the object it kept.
 BRCancelSendResult BRPeerManagerCancelSend(BRPeerManager *manager, UInt256 txHash, uint64_t approvedFee,
-                                           uint64_t approvedAmount, const void *seed, size_t seedLen,
-                                           const BRCancelSendPlatform *platform, BRTransaction **cancelOut);
+                                           uint64_t approvedAmount, const UInt256 approvedLater[],
+                                           size_t approvedLaterCount, const void *seed, size_t seedLen,
+                                           const BRCancelSendPlatform *platform, BRTransaction **cancelOut,
+                                           UInt256 **removedOut, size_t *removedCountOut);
 
 // number of connected peers that have relayed the given unconfirmed transaction
 size_t BRPeerManagerRelayCount(BRPeerManager *manager, UInt256 txHash);

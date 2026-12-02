@@ -10163,8 +10163,10 @@ void cancel_send_kat_before_swap_hook(BRPeerManager *manager, UInt256 txHash);  
 // the send and everything built on it, runs inside one hold of this lock, between the snapshot and the purge
 // BRPeerManagerRemoveTransaction uses. Lock order is the manager's usual one: this lock, then the wallet's.
 BRCancelSendResult BRPeerManagerCancelSend(BRPeerManager *manager, UInt256 txHash, uint64_t approvedFee,
-                                           uint64_t approvedAmount, const void *seed, size_t seedLen,
-                                           const BRCancelSendPlatform *platform, BRTransaction **cancelOut)
+                                           uint64_t approvedAmount, const UInt256 approvedLater[],
+                                           size_t approvedLaterCount, const void *seed, size_t seedLen,
+                                           const BRCancelSendPlatform *platform, BRTransaction **cancelOut,
+                                           UInt256 **removedOut, size_t *removedCountOut)
 {
     BRTransaction *tx = NULL, *copy;
     UInt256 *later = NULL, *removed = NULL, cancelHash;
@@ -10173,12 +10175,16 @@ BRCancelSendResult BRPeerManagerCancelSend(BRPeerManager *manager, UInt256 txHas
     BRCancelSendResult r;
 
     if (cancelOut) *cancelOut = NULL;
+    if (removedOut) *removedOut = NULL;
+    if (removedCountOut) *removedCountOut = 0;
     if (! manager) return BR_CANCEL_NO_MANAGER;   // no manager is paired with the wallet
-    if (! cancelOut || ! platform || ! platform->claim || ! platform->release || UInt256IsZero(txHash)) return BR_CANCEL_ARGUMENTS;
+    if (! cancelOut || ! platform || ! platform->claim || ! platform->release || UInt256IsZero(txHash) ||
+        (removedOut && ! removedCountOut)) return BR_CANCEL_ARGUMENTS;
     assert(manager->wallet != NULL);   // set once in BRPeerManagerNewEx, never cleared
 
     // Steps 1 to 3: check and build under the wallet lock, sign outside it.
-    r = BRWalletCancelBuildSigned(manager->wallet, txHash, approvedFee, approvedAmount, platform->assetDetectionComplete,
+    r = BRWalletCancelBuildSigned(manager->wallet, txHash, approvedFee, approvedAmount, approvedLater,
+                                  approvedLaterCount, platform->assetDetectionComplete,
                                   seed, seedLen, &tx, &later, &laterCount);
     if (r != BR_CANCEL_OK) return r;
 
@@ -10245,7 +10251,8 @@ BRCancelSendResult BRPeerManagerCancelSend(BRPeerManager *manager, UInt256 txHas
 
     // By txid only, with both locks released: nothing handed out here is an object the wallet can free.
     BRWalletCancelDeliver(manager->wallet, removed, removedCount, cancelHash, balance, platform->info, platform->cancelAdded);
-    free(removed);
+    if (removedOut) { *removedOut = removed; *removedCountOut = removedCount; }
+    else free(removed);
     *cancelOut = copy;
     return BR_CANCEL_OK;
 }

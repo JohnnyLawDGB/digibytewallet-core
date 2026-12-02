@@ -30,9 +30,11 @@ extern "C" {
 // Steps 1 to 3 of the cancel: check and build under the wallet lock, then sign outside it. On BR_CANCEL_OK
 // *txOut is the signed cancel (the caller's until BRWalletCancelSwap takes it) and *laterOut the txids of
 // the sends built on txHash as of the check (malloc'd, the caller's; NULL when there are none). On any other
-// answer nothing is handed out and nothing signed is left.
+// answer nothing is handed out and nothing signed is left. approvedLater: the txids of the later sends the user
+// was shown; a different set is BR_CANCEL_NOT_APPROVED.
 BRCancelSendResult BRWalletCancelBuildSigned(BRWallet *wallet, UInt256 txHash, uint64_t approvedFee,
-                                             uint64_t approvedAmount, int assetDetectionComplete,
+                                             uint64_t approvedAmount, const UInt256 approvedLater[],
+                                             size_t approvedLaterCount, int assetDetectionComplete,
                                              const void *seed, size_t seedLen, BRTransaction **txOut,
                                              UInt256 **laterOut, size_t *laterCountOut);
 

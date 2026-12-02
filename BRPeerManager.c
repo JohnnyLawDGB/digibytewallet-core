@@ -25,6 +25,7 @@
 #include <arpa/inet.h>   // inet_ntop for IPv6-correct peer logging
 #include "BRPeerManager.h"
 #include "BRPublishOutcome.h"
+#include "BRWalletCancelSwap.h"   // the wallet halves of BRPeerManagerCancelSend, declared for this file only
 #include "BRPeerConnectPolicy.h"
 #include "BRSet.h"
 #include "BRArray.h"
@@ -10150,6 +10151,103 @@ void BRPeerManagerRemoveTransaction(BRPeerManager *manager, UInt256 txHash)
 
     MGR_UNLOCK(manager);
     _BRPeerManagerFlushAnswers(manager);
+}
+
+#ifdef CANCEL_SEND_KAT_HOOK
+void cancel_send_kat_before_swap_hook(BRPeerManager *manager, UInt256 txHash);   // host KAT only; never defined in a production build
+#endif
+
+// CANCEL-SEND (BRPeerManager.h has the contract, BRCancelSend.h the rules). The swap is this manager's and not
+// the wallet's because the publish list holds plain pointers to transactions the wallet owns: a peer handler
+// that looks one up and reads it holds this lock from the lookup to the last use, so the swap, which frees
+// the send and everything built on it, runs inside one hold of this lock, between the snapshot and the purge
+// BRPeerManagerRemoveTransaction uses. Lock order is the manager's usual one: this lock, then the wallet's.
+BRCancelSendResult BRPeerManagerCancelSend(BRPeerManager *manager, UInt256 txHash, uint64_t approvedFee,
+                                           uint64_t approvedAmount, const void *seed, size_t seedLen,
+                                           const BRCancelSendPlatform *platform, BRTransaction **cancelOut)
+{
+    BRTransaction *tx = NULL, *copy;
+    UInt256 *later = NULL, *removed = NULL, cancelHash;
+    size_t laterCount = 0, removedCount = 0;
+    uint64_t balance = 0;
+    BRCancelSendResult r;
+
+    if (cancelOut) *cancelOut = NULL;
+    if (! manager) return BR_CANCEL_NO_MANAGER;   // no manager is paired with the wallet
+    if (! cancelOut || ! platform || ! platform->claim || ! platform->release || UInt256IsZero(txHash)) return BR_CANCEL_ARGUMENTS;
+    assert(manager->wallet != NULL);   // set once in BRPeerManagerNewEx, never cleared
+
+    // Steps 1 to 3: check and build under the wallet lock, sign outside it.
+    r = BRWalletCancelBuildSigned(manager->wallet, txHash, approvedFee, approvedAmount, platform->assetDetectionComplete,
+                                  seed, seedLen, &tx, &later, &laterCount);
+    if (r != BR_CANCEL_OK) return r;
+
+    // The caller's copy, made before anything changes: after the swap nothing may fail.
+    copy = BRTransactionCopy(tx);
+
+    if (! copy) {
+        BRTransactionFree(tx);
+        free(later);
+        return BR_CANCEL_NO_MEMORY;
+    }
+
+    // Step 4: the claim, for the SIGNED txid (a legacy input's signature is part of it).
+    cancelHash = tx->txHash;
+
+    if (! platform->claim(cancelHash, tx->inputs, tx->inCount, platform->now)) {
+        BRTransactionFree(tx);
+        BRTransactionFree(copy);
+        free(later);
+        return BR_CANCEL_RESERVED;
+    }
+
+#ifdef CANCEL_SEND_KAT_HOOK
+    cancel_send_kat_before_swap_hook(manager, txHash);   // host KAT only: acts where another thread could
+#endif
+
+    // Step 5: check again and swap, in one hold of this lock and, inside it, one hold of the wallet lock.
+#ifndef CANCEL_SEND_RED_NO_PURGE
+    MGR_LOCK(manager);
+
+    size_t listed = array_count(manager->publishedTx);
+    int held[listed > 0 ? listed : 1];
+    _BRPeerManagerSnapshotHeld(manager, held);
+#endif
+    r = BRWalletCancelSwap(manager->wallet, txHash, tx, later, laterCount, platform->assetDetectionComplete,
+                           &removed, &removedCount, &balance);
+#ifndef CANCEL_SEND_RED_NO_PURGE
+    if (r == BR_CANCEL_OK) {
+        // No entry outlives its record: the wallet's own records that were listed (a send a peer relayed
+        // back, the parent of a published child) and the list's own copies alike, by cached txid.
+        _BRPeerManagerPurgeReleasedRecords(manager, held);
+
+        for (size_t i = 0; i < removedCount; i++) {
+            _BRTxPeerListDrop(manager->txRejects, removed[i]);
+            _BRTxPeerListDrop(manager->txRelays, removed[i]);
+            _BRTxPeerListDrop(manager->txRequests, removed[i]);
+        }
+    }
+
+    MGR_UNLOCK(manager);
+    _BRPeerManagerFlushAnswers(manager);
+#endif
+
+    // Step 6. The claim is released on every way out after step 4: the wallet now holds the cancel's coins as
+    // spent by the cancel, or nothing was swapped and the signed transaction is freed here.
+    platform->release(cancelHash);
+    free(later);
+
+    if (r != BR_CANCEL_OK) {
+        BRTransactionFree(tx);
+        BRTransactionFree(copy);
+        return r;
+    }
+
+    // By txid only, with both locks released: nothing handed out here is an object the wallet can free.
+    BRWalletCancelDeliver(manager->wallet, removed, removedCount, cancelHash, balance, platform->info, platform->cancelAdded);
+    free(removed);
+    *cancelOut = copy;
+    return BR_CANCEL_OK;
 }
 
 // A peer's network group: see _BRAddressNetGroup.

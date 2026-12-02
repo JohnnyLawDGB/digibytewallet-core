@@ -20,8 +20,9 @@
 //    5. otherwise the tx is registered pending (blockHeight TX_UNCONFIRMED, timestamp 0) with
 //       BRWalletRegisterTransactionUnproven. Refused -> BR_SERVER_TX_NOT_WALLET; the tx is freed unless the wallet's
 //       record of the hash is now this very object (an unconfirmed non-wallet tx the wallet keeps).
-//    6. the server height is applied (BRServerTxApplyHeight). BR_SERVER_HEIGHT_UNPROVABLE -> the tx is removed again
-//       (BRWalletRemoveTransaction) -> BR_SERVER_TX_NOT_KEPT_UNPROVABLE. Any other answer -> BR_SERVER_TX_IMPORTED.
+//    6. the server height is applied (BRServerTxApplyHeight). BR_SERVER_HEIGHT_UNPROVABLE -> the tx is removed again,
+//       through the manager (BRPeerManagerRemoveTransaction: the publish list may name it by now)
+//       -> BR_SERVER_TX_NOT_KEPT_UNPROVABLE. Any other answer -> BR_SERVER_TX_IMPORTED.
 //  The platform's "added" boolean (the bridge's return value) is BRServerTxImportAdded(result).
 //
 //  BRServerTxApplyHeight: a height <= 0 or >= TX_UNCONFIRMED, or no manager, is BR_SERVER_HEIGHT_REFUSED without
@@ -35,7 +36,8 @@
 //  BRServerTxUnprovableNoteTake, which returns it (0 = none) and resets it to 0. Atomic, relaxed, like the bridge's
 //  static it replaces; one note per wallet session (the bridge kept one per process).
 //
-//  The caller keeps wallet and manager alive for the whole call (Android: PEER_GUARD).
+//  The caller keeps wallet and manager alive for the whole call (Android: PEER_GUARD), and manager, when given, is
+//  the one built on wallet: the import removes through it.
 //  Host KAT: digibytewallet-android native/src/test/host/server_tx_import_kat/ (runs the bridge's functions and these
 //  side by side and requires the same answers and the same wallet afterwards).
 //  Header-only, static inline; no locking or I/O of its own.
@@ -108,6 +110,10 @@ static inline int BRServerTxImportAdded(BRServerTxImportResult r)
     return r == BR_SERVER_TX_IMPORTED || r == BR_SERVER_TX_PROMOTED;
 }
 
+#ifdef SERVER_TX_IMPORT_KAT_HOOK
+void server_tx_import_kat_hook(BRWallet *wallet, BRPeerManager *manager, UInt256 txHash);   // host KAT only; never defined in a production build
+#endif
+
 static inline BRServerTxImportResult BRServerTxImport(BRWallet *wallet, BRPeerManager *manager, const uint8_t *buf,
                                                       size_t len, int64_t blockHeight, int64_t blockTimestamp,
                                                       BRServerTxUnprovableNote *note, BRServerTxHeightLog *log)
@@ -146,8 +152,19 @@ static inline BRServerTxImportResult BRServerTxImport(BRWallet *wallet, BRPeerMa
     if (! BRWalletRegisterOutcomeHeld(held)) BRTransactionFree(tx);
     tx = NULL;
     if (! ok) return BR_SERVER_TX_NOT_WALLET;
+#ifdef SERVER_TX_IMPORT_KAT_HOOK
+    server_tx_import_kat_hook(wallet, manager, txHash);   // host KAT only: acts where a peer thread could
+#endif
     if (BRServerTxApplyHeight(manager, txHash, blockHeight, blockTimestamp, note, log) == BR_SERVER_HEIGHT_UNPROVABLE) {
-        BRWalletRemoveTransaction(wallet, txHash);
+        // Removed through the manager, never the wallet alone: between the registration above and here a peer
+        // that relays the same transaction makes the manager list the wallet's record, and a removal under the
+        // wallet lock alone would leave that entry pointing at freed memory. UNPROVABLE is only ever the
+        // manager's answer, so there is one here; it is the manager paired with `wallet`.
+#ifdef SERVER_TX_IMPORT_RED_DIRECT_REMOVE
+        BRWalletRemoveTransaction(wallet, txHash);   // comparison arm only (cancel_send_kat): the earlier shape
+#else
+        BRPeerManagerRemoveTransaction(manager, txHash);
+#endif
         return BR_SERVER_TX_NOT_KEPT_UNPROVABLE;
     }
     return BR_SERVER_TX_IMPORTED;

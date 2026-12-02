@@ -27,6 +27,7 @@
 
 #include "BRTransaction.h"
 #include "BRSendGate.h"
+#include "BRCancelSend.h"
 #include "BRAddress.h"
 #include "BRBIP32Sequence.h"
 #include "BRInt.h"
@@ -628,6 +629,14 @@ void BRWalletLowerVerifiedMark(BRWallet *wallet, uint32_t height);
 // from, so a seeded mark above that block does not survive: the count then follows the headers as they arrive.
 // The value must come from this wallet's own earlier sync and from nowhere else.
 void BRWalletSeedVerifiedMark(BRWallet *wallet, uint32_t mark);
+
+// CANCEL-SEND (BRCancelSend.h): what a cancel of the wallet's unconfirmed send txHash would be, for the dialog.
+// Read-only: it builds, signs and changes nothing. assetDetectionComplete is the platform saying asset
+// detection ran to completion in this process. When `later` is given, the txids of the sends built on txHash
+// (cancelled with it) are written there, at most laterCap of them; plan.laterCount is always the full count.
+// The cancel itself is made by BRPeerManagerCancelSend (BRPeerManager.h), which works the plan out again.
+BRCancelPlan BRWalletCancelPlan(BRWallet *wallet, UInt256 txHash, int assetDetectionComplete, UInt256 later[],
+                                size_t laterCap);
 
 // returns the amount received by the wallet from the transaction (total outputs to change and/or receive addresses)
 uint64_t BRWalletAmountReceivedFromTx(BRWallet *wallet, const BRTransaction *tx);

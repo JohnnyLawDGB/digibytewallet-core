@@ -784,6 +784,49 @@ void BRPeerManagerPublishTx(BRPeerManager *manager, BRTransaction *tx, void *inf
 // held, so a consumer must not call back into a BRPeerManager* function from them.
 void BRPeerManagerRemoveTransaction(BRPeerManager *manager, UInt256 txHash);
 
+// CANCEL-SEND ("Cancel this send", BRCancelSend.h): the ONE entry that cancels the wallet's unconfirmed send
+// txHash. It takes no transaction, input, output or address: it builds the cancel itself from the plain
+// inputs of that send, paid to one fresh change address of this wallet, and signs it with keys derived from
+// `seed`. It is the only signer outside the spend guard (BRSpendGate.h), and it does not ask the send gate.
+//
+// approvedFee, approvedAmount and approvedLater (the txids of the sends built on txHash, which are cancelled
+// with it) are what the user was shown (BRWalletCancelPlan): a cancel that would cost or return anything
+// else, or take a different set of later sends with it, is refused (BR_CANCEL_NOT_APPROVED). `platform` carries the coin reservation to use, the platform's word
+// that asset detection completed, and an optional txid callback (BRCancelSend.h).
+//
+// Inside the one call:
+//   1-2  check and build, under the wallet lock;
+//   3    sign, outside both locks;
+//   4    claim the signed cancel's inputs in the caller's coin reservation, for the signed cancel's txid;
+//   5    in one hold of this manager's lock and, inside it, one hold of the wallet lock: every check again on
+//        the signed transaction, then the send and everything built on it leave the wallet and the cancel
+//        goes in; then every publish-list entry the wallet held before and does not hold now is dropped (a
+//        publish still pending on one is answered ECANCELED, once, after the unlock), and the relay, reject
+//        and request records of each removed txid are dropped;
+//   6    release the claim; then, with both locks released and by txid only: the wallet's txDeleted for each
+//        removed transaction, platform->cancelAdded, the wallet's balanceChanged. The wallet's txAdded is not
+//        called.
+//
+// BR_CANCEL_OK: *cancelOut is a copy of the signed cancel that the caller owns (to save, then to publish with
+// BRPeerManagerPublishTx); the wallet holds its own record of it, valid and without a height, and holds
+// neither the send nor anything built on it; when removedOut is given, *removedOut lists the txids that left
+// the wallet (malloc'd, the caller's to free; the later sends first, txHash last). Any other answer: *cancelOut
+// and *removedOut are NULL, the wallet and the publish
+// list are as they were, nothing signed is left, and the claim is released.
+//
+// manager == NULL (no peer manager is paired with the wallet) is refused with BR_CANCEL_NO_MANAGER.
+//
+// THE PLATFORM'S PART, which the core cannot do for it:
+//   - for the length of the call no other platform thread registers or removes a wallet transaction (the
+//     wallet's txAdded is delivered outside both of the core's locks; Android holds PEER_GUARD);
+//   - it never hands a publish entry an object the wallet holds: it registers through BRWalletRegisterOwnSend
+//     and publishes the object it kept.
+BRCancelSendResult BRPeerManagerCancelSend(BRPeerManager *manager, UInt256 txHash, uint64_t approvedFee,
+                                           uint64_t approvedAmount, const UInt256 approvedLater[],
+                                           size_t approvedLaterCount, const void *seed, size_t seedLen,
+                                           const BRCancelSendPlatform *platform, BRTransaction **cancelOut,
+                                           UInt256 **removedOut, size_t *removedCountOut);
+
 // number of connected peers that have relayed the given unconfirmed transaction
 size_t BRPeerManagerRelayCount(BRPeerManager *manager, UInt256 txHash);
 

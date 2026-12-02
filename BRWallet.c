@@ -31,6 +31,7 @@
 #include "BRAssetHold.h"
 #include "BRDigiDollar.h"
 #include "BRNetwork.h"
+#include "BRWalletCancelSwap.h"    // the cancel halves, for the peer manager only
 #include "BRSavedTransactions.h"   // BR_SAVED_TRANSACTIONS_MAX_COUNT, the writer's limit too
 #include <stdlib.h>
 #include <inttypes.h>
@@ -3841,6 +3842,495 @@ void BRWalletSeedVerifiedMark(BRWallet *wallet, uint32_t mark)
     pthread_mutex_lock(&wallet->lock);
     if (mark > wallet->verifiedMark) wallet->verifiedMark = mark;
     pthread_mutex_unlock(&wallet->lock);
+}
+
+// ---- "Cancel this send" (BRCancelSend.h) ---------------------------------------------------------------------
+//
+// The plan, the build-and-sign half and the swap half. BRWalletCancelPlan is public and read-only. The two
+// halves are declared in BRWalletCancelSwap.h for the peer manager only: BRPeerManagerCancelSend is the one
+// caller of each, and it runs the swap inside its own lock (the publish list points at wallet transactions).
+//
+// Nothing here asks the spend guard or the send gate, and nothing here is reached by any other signer: the
+// guard, the gate and coin selection are as they were.
+//
+// Comparison arms for cancel_send_kat only, never defined in a production build:
+//   CANCEL_SEND_RED_ASSET_INPUT     an output the wallet's asset list names qualifies as a cancel input
+//   CANCEL_SEND_RED_TX_LOCAL        the funding-transaction rule for an asset or DigiDollar send is not asked
+//   CANCEL_SEND_RED_LAST_OUTPUT     the last output of a funding transaction that carries asset data qualifies
+//   CANCEL_SEND_RED_LATER_APPROVAL  the sends built on the send are not compared with the ones the user approved
+//   CANCEL_SEND_RED_FOREIGN_OUTPUT  the cancel's one output is not checked to pay this wallet's change chain
+//   CANCEL_SEND_RED_SECOND_CHECK    the swap checks nothing again
+//   CANCEL_SEND_RED_NO_PURGE        the swap runs under the wallet lock alone, with no purge (BRPeerManager.c)
+// CANCEL_SEND_KAT_HOOK (host KAT only) adds two hooks: one that may replace the cancel's address before it is
+// checked (here), and one between the claim and the swap, where another thread could act (BRPeerManager.c).
+
+#ifdef CANCEL_SEND_KAT_HOOK
+void cancel_send_kat_address_hook(BRAddress *addr);   // host KAT only; never defined in a production build
+#endif
+
+#define CANCEL_OUTPUT_SCRIPT_LEN 22   // the one output pays a BIP84 change address: P2WPKH
+
+// What the first check works out. inputIdx: the positions in the send's inputs that qualify, in its order.
+// later: the txids of the wallet transactions built on the send, parents before children as found.
+typedef struct {
+    size_t *inputIdx, inputCount, vsize;
+    uint64_t inputTotal, fee, amount;
+    UInt256 *later;
+    size_t laterCount;
+} _BRCancelWork;
+
+static void _BRCancelWorkFree(_BRCancelWork *work)
+{
+    free(work->inputIdx);
+    free(work->later);
+    memset(work, 0, sizeof(*work));
+}
+
+// 1 when the wallet's asset list, the asset layer's registrations or an asset instruction of p itself names
+// output n of p. assetUtxos is rebuilt from every valid transaction and is not pruned of spends, so it still
+// answers for an outpoint the wallet holds as spent. Caller holds wallet->lock.
+static int _BRWalletCancelOutputIsAsset(BRWallet *wallet, const BRTransaction *p, uint32_t n)
+{
+#ifdef CANCEL_SEND_RED_ASSET_INPUT
+    (void)wallet; (void)p; (void)n;
+    return 0;   // comparison arm only
+#else
+    BRUTXO o = { p->txHash, n };
+
+    return BRWalletUtxoIsAsset(wallet, &o) || _BRWalletIsAssetOverride(wallet, p->txHash, n) ||
+           BRTxOutputIsAsset(p, &p->outputs[n]);
+#endif
+}
+
+// 1 when x is a DigiAsset or DigiDollar send: it carries asset data (decided or not) or the DigiDollar
+// marker, or one of its inputs spends a token output. Caller holds wallet->lock.
+static int _BRWalletCancelIsTokenSend(BRWallet *wallet, const BRTransaction *x)
+{
+    if (BRTxAssetCarrier(x, NULL) != DA_TX_NONE || BRDigiDollarTxMarked(x)) return 1;
+
+    for (size_t i = 0; i < x->inCount; i++) {
+        BRTransaction *p = BRSetGet(wallet->allTx, &x->inputs[i].txHash);
+        uint32_t n = x->inputs[i].index;
+
+        if (p && n < p->outCount && (_BRWalletCancelOutputIsAsset(wallet, p, n) || _BRTxOutputOneFamilyHeld(p, n))) return 1;
+    }
+
+    return 0;
+}
+
+// 1 when input i of x is a plain coin a cancel of x may spend (BRCancelSend.h has the rules). Not keyed by
+// key tree: the questions are who holds the funding transaction, what its output is and what it carries.
+// Caller holds wallet->lock.
+static int _BRWalletCancelInputQualifies(BRWallet *wallet, const BRTransaction *x, size_t i, int xIsToken)
+{
+    BRTransaction *p = BRSetGet(wallet->allTx, &x->inputs[i].txHash);
+    uint32_t n = x->inputs[i].index;
+    const BRTxOutput *out;
+
+    if (! p || n >= p->outCount || BRSetContains(wallet->foreignTx, p)) return 0;      // not one of the wallet's
+    if (p->blockHeight >= TX_UNCONFIRMED || BRSetContains(wallet->invalidTx, p)) return 0;   // no height, or beaten
+
+    for (size_t k = array_count(wallet->unprovenHeights); k > 0; k--) {                 // a height a server reported
+        if (UInt256Eq(wallet->unprovenHeights[k - 1], p->txHash)) return 0;
+    }
+
+    if (_BRTxIsCoinbase(p) && wallet->blockHeight < p->blockHeight + _BRCoinbaseMaturity(p->blockHeight)) return 0;
+    out = &p->outputs[n];
+    if (out->address[0] == '\0' || ! _BRWalletIsDerivedLocked(wallet, out->address)) return 0;   // not ours to sign
+    if (! _BRWalletOutputSignable(out) || out->amount == 0 || out->amount > MAX_MONEY) return 0;
+    if (_BRWalletCancelOutputIsAsset(wallet, p, n) || _BRTxOutputOneFamilyHeld(p, n)) return 0;
+#ifndef CANCEL_SEND_RED_LAST_OUTPUT
+    // Implicit change, for EVERY send: DigiAssets credits the units no instruction assigns to the LAST output
+    // of the transfer, and nothing in that transaction's instructions names it. The wallet's lists know such
+    // an output only once asset detection has reached it, and a plain send built before that could have taken
+    // it as a coin. A cancel is a new broadcast: re-spending it as plain DGB would burn the units. So the last
+    // output of a funding transaction that carries asset data (decided or not) is never a cancel input,
+    // whatever the lists say and whatever kind of send is being cancelled.
+    if (n + 1 == p->outCount && BRTxAssetCarrier(p, NULL) != DA_TX_NONE) return 0;
+#endif
+#ifndef CANCEL_SEND_RED_TX_LOCAL
+    // The same reading, wider, for a token send: the wallet knows which outputs hold units only from a list
+    // the platform replays after a start, which skips rows the asset layer marked spent. So for a token send
+    // no output at all of a transaction that carries asset data or the DigiDollar marker funds a cancel input.
+    if (xIsToken && (BRTxAssetCarrier(p, NULL) != DA_TX_NONE || BRDigiDollarTxMarked(p))) return 0;
+#else
+    (void)xIsToken;
+#endif
+    return 1;
+}
+
+// The first check and the plan of a cancel of txHash (steps 1 and 2 of the entry, without the build), for
+// one output whose script is outScriptLen bytes. Fills work in every case; the caller releases it with
+// _BRCancelWorkFree. Changes nothing in the wallet. Caller holds wallet->lock.
+static BRCancelSendResult _BRWalletCancelPlanLocked(BRWallet *wallet, UInt256 txHash, int assetDetectionComplete,
+                                                    size_t outScriptLen, _BRCancelWork *work)
+{
+    BRTransaction *x = BRSetGet(wallet->allTx, &txHash), *t, *p;
+    size_t i, j, k, laterCap = 0, inputsVSize = 0;
+    int xIsToken, grew, found;
+
+    memset(work, 0, sizeof(*work));
+    if (! x || BRSetContains(wallet->foreignTx, x)) return BR_CANCEL_NOT_HELD;
+    if (x->blockHeight != TX_UNCONFIRMED) return BR_CANCEL_CONFIRMED;
+    if (BRSetContains(wallet->invalidTx, x)) return BR_CANCEL_INVALID;
+    if (! wallet->historyComplete) return BR_CANCEL_HISTORY_INCOMPLETE;
+    if (! assetDetectionComplete) return BR_CANCEL_ASSETS_NOT_DETECTED;
+    if (! _BRWalletTxSpendsWalletCoin(wallet, x)) return BR_CANCEL_NOT_OWN_SEND;
+
+    for (i = 0; i < x->inCount; i++) {   // the oldest of its chain: no input from a transaction without a height
+        p = BRSetGet(wallet->allTx, &x->inputs[i].txHash);
+        if (p && p->blockHeight == TX_UNCONFIRMED) return BR_CANCEL_NOT_OLDEST;
+    }
+
+    // Every input of x is spent by x and by x only: no other transaction the wallet holds spends one. Such a
+    // transaction is held as invalid behind x, and taking x out would make it valid again in x's place.
+    for (i = array_count(wallet->transactions); i > 0; i--) {
+        t = wallet->transactions[i - 1];
+        if (t == x) continue;
+
+        for (j = 0; j < t->inCount; j++) {
+            for (k = 0; k < x->inCount; k++) {
+                if (t->inputs[j].index == x->inputs[k].index && UInt256Eq(t->inputs[j].txHash, x->inputs[k].txHash))
+                    return BR_CANCEL_CONFLICT;
+            }
+        }
+    }
+
+    // The sends built on x, to any depth: they leave the wallet with it. Repeated until a pass finds none,
+    // so the answer does not rest on the order of the wallet's list.
+    do {
+        grew = 0;
+
+        for (i = 0; i < array_count(wallet->transactions); i++) {
+            t = wallet->transactions[i];
+            if (t == x) continue;
+
+            for (found = 0, k = 0; ! found && k < work->laterCount; k++) found = UInt256Eq(work->later[k], t->txHash);
+            if (found) continue;
+
+            for (j = 0; ! found && j < t->inCount; j++) {
+                found = UInt256Eq(t->inputs[j].txHash, txHash);
+                for (k = 0; ! found && k < work->laterCount; k++) found = UInt256Eq(work->later[k], t->inputs[j].txHash);
+            }
+
+            if (! found) continue;
+            if (t->blockHeight != TX_UNCONFIRMED) return BR_CANCEL_LATER_SEND_CONFIRMED;
+
+            if (work->laterCount == laterCap) {
+                UInt256 *grown = realloc(work->later, sizeof(UInt256)*(laterCap ? laterCap*2 : 8));
+
+                if (! grown) return BR_CANCEL_NO_MEMORY;
+                work->later = grown;
+                laterCap = laterCap ? laterCap*2 : 8;
+            }
+
+            work->later[work->laterCount++] = t->txHash;
+            grew = 1;
+        }
+    } while (grew);
+
+    xIsToken = _BRWalletCancelIsTokenSend(wallet, x);
+    work->inputIdx = malloc(sizeof(size_t)*(x->inCount ? x->inCount : 1));
+    if (! work->inputIdx) return BR_CANCEL_NO_MEMORY;
+
+    for (i = 0; i < x->inCount; i++) {
+        if (! _BRWalletCancelInputQualifies(wallet, x, i, xIsToken)) continue;
+
+        for (found = 0, k = 0; ! found && k < work->inputCount; k++) {   // an outpoint listed twice counts once
+            found = (x->inputs[work->inputIdx[k]].index == x->inputs[i].index &&
+                     UInt256Eq(x->inputs[work->inputIdx[k]].txHash, x->inputs[i].txHash));
+        }
+
+        if (found) continue;
+        p = BRSetGet(wallet->allTx, &x->inputs[i].txHash);
+        work->inputIdx[work->inputCount++] = i;
+        work->inputTotal = _BRMoneyAdd(work->inputTotal, p->outputs[x->inputs[i].index].amount);
+        inputsVSize += _BRWalletInputVSize(&p->outputs[x->inputs[i].index]);
+    }
+
+    if (work->inputCount == 0) return BR_CANCEL_NO_QUALIFYING_INPUT;
+
+    // Version and lock time, the two counts, each input at its signed size, the one output, and the witness
+    // marker, flag and one stack count per input (weight units, rounded up). Never below the signed size.
+    work->vsize = 8 + BRVarIntSize(work->inputCount) + BRVarIntSize(1) + inputsVSize +
+                  8 + BRVarIntSize(outScriptLen) + outScriptLen + (2 + work->inputCount + 3)/4;
+    // The wallet's rate, not DEFAULT_FEE_PER_KB. They are the same unless connected peers' feefilters asked for
+    // more: _peerSetFeePerKb (BRPeerManager.c) raises the wallet's rate to 3/2 of the second-highest filter when
+    // that is above the default, and never lowers it. A cancel priced at the default would then be below what
+    // those peers relay, and a cancel that is not relayed cancels nothing. (The DigiDollar builder can use the
+    // default because its 0.1 DGB floor is far above any size-based fee.) _txFee never goes below the relay
+    // minimum, and the caller must have approved exactly this fee.
+    work->fee = _txFee(wallet->feePerKb, work->vsize);
+
+    if (work->inputTotal <= work->fee || work->inputTotal - work->fee <= _BRMinOutputAmountAt(wallet->feePerKb)) {
+        work->amount = (work->inputTotal > work->fee) ? work->inputTotal - work->fee : 0;
+        return BR_CANCEL_DUST;
+    }
+
+    work->amount = work->inputTotal - work->fee;
+    return BR_CANCEL_OK;
+}
+
+BRCancelPlan BRWalletCancelPlan(BRWallet *wallet, UInt256 txHash, int assetDetectionComplete, UInt256 later[],
+                                size_t laterCap)
+{
+    BRCancelPlan plan;
+    _BRCancelWork work;
+
+    memset(&plan, 0, sizeof(plan));
+    plan.result = BR_CANCEL_ARGUMENTS;
+    if (! wallet || UInt256IsZero(txHash)) return plan;
+    pthread_mutex_lock(&wallet->lock);
+    plan.result = _BRWalletCancelPlanLocked(wallet, txHash, assetDetectionComplete, CANCEL_OUTPUT_SCRIPT_LEN, &work);
+    plan.inputCount = work.inputCount;
+    plan.inputTotal = work.inputTotal;
+    plan.vsize = work.vsize;
+    plan.fee = work.fee;
+    plan.amount = work.amount;
+    plan.laterCount = work.laterCount;
+    for (size_t i = 0; later && i < work.laterCount && i < laterCap; i++) later[i] = work.later[i];
+    pthread_mutex_unlock(&wallet->lock);
+    _BRCancelWorkFree(&work);
+    return plan;
+}
+
+// 1 when out pays an address on this wallet's BIP84 change chain, where every send's change goes. A cancel
+// pays nothing else: not a receive address, not an account-tree address, not an address that is only watched.
+// Caller holds wallet->lock.
+static int _BRWalletCancelOutputIsOwn(BRWallet *wallet, const BRTxOutput *out)
+{
+#ifdef CANCEL_SEND_RED_FOREIGN_OUTPUT
+    (void)wallet; (void)out;
+    return 1;   // comparison arm only
+#else
+    if (out->address[0] == '\0' || out->scriptLen != CANCEL_OUTPUT_SCRIPT_LEN) return 0;
+
+    for (size_t i = array_count(wallet->internalChainSegwit); i > 0; i--) {
+        if (BRAddressEq(out->address, &wallet->internalChainSegwit[i - 1])) return 1;
+    }
+
+    return 0;
+#endif
+}
+
+BRCancelSendResult BRWalletCancelBuildSigned(BRWallet *wallet, UInt256 txHash, uint64_t approvedFee,
+                                             uint64_t approvedAmount, const UInt256 approvedLater[],
+                                             size_t approvedLaterCount, int assetDetectionComplete,
+                                             const void *seed, size_t seedLen, BRTransaction **txOut,
+                                             UInt256 **laterOut, size_t *laterCountOut)
+{
+    BRAddress addr = BR_ADDRESS_NONE;
+    BRTransaction *tx, *x, *p;
+    BRCancelSendResult r;
+    _BRCancelWork work;
+    uint8_t script[64];
+    size_t scriptLen;
+
+    if (txOut) *txOut = NULL;
+    if (laterOut) *laterOut = NULL;
+    if (laterCountOut) *laterCountOut = 0;
+    if (! wallet || ! txOut || ! laterOut || ! laterCountOut || UInt256IsZero(txHash) ||
+        (approvedLaterCount > 0 && ! approvedLater)) return BR_CANCEL_ARGUMENTS;
+    if (! seed || seedLen == 0) return BR_CANCEL_SIGN_FAILED;
+
+    // The first unused address of the BIP84 change chain, as for any send's change. Taken before the lock:
+    // the call takes the wallet lock itself.
+    if (BRWalletUnusedAddrs(wallet, &addr, 1, 1, 1) < 1) return BR_CANCEL_NO_MEMORY;
+#ifdef CANCEL_SEND_KAT_HOOK
+    cancel_send_kat_address_hook(&addr);
+#endif
+    scriptLen = BRAddressScriptPubKey(script, sizeof(script), addr.s);
+    if (scriptLen == 0 || scriptLen > sizeof(script)) return BR_CANCEL_OUTPUT_NOT_OWN;
+    tx = BRTransactionNew();
+    if (! tx) return BR_CANCEL_NO_MEMORY;
+
+    BRTransactionAddOutput(tx, 0, script, scriptLen);   // the one output; its amount is set once the plan is known
+    memset(&work, 0, sizeof(work));
+
+    pthread_mutex_lock(&wallet->lock);
+    // The address first: an entry that would pay anything but this wallet's change chain goes no further.
+    if (tx->outCount != 1) r = BR_CANCEL_NO_MEMORY;
+    else if (! _BRWalletCancelOutputIsOwn(wallet, &tx->outputs[0])) r = BR_CANCEL_OUTPUT_NOT_OWN;
+    else r = _BRWalletCancelPlanLocked(wallet, txHash, assetDetectionComplete, scriptLen, &work);
+
+    if (r == BR_CANCEL_OK && (work.fee != approvedFee || work.amount != approvedAmount)) r = BR_CANCEL_NOT_APPROVED;
+#ifndef CANCEL_SEND_RED_LATER_APPROVAL
+    // The sends built on this one are cancelled with it, and their payees are not paid: the set must be exactly
+    // the one the user was shown. One that arrived since the dialog was never approved.
+    if (r == BR_CANCEL_OK && work.laterCount != approvedLaterCount) r = BR_CANCEL_NOT_APPROVED;
+
+    for (size_t i = 0; r == BR_CANCEL_OK && i < work.laterCount; i++) {
+        int found = 0;
+
+        for (size_t k = 0; ! found && k < approvedLaterCount; k++) found = UInt256Eq(approvedLater[k], work.later[i]);
+        if (! found) r = BR_CANCEL_NOT_APPROVED;
+    }
+#endif
+
+    if (r == BR_CANCEL_OK) {
+        x = BRSetGet(wallet->allTx, &txHash);
+
+        for (size_t k = 0; k < work.inputCount; k++) {
+            const BRTxInput *in = &x->inputs[work.inputIdx[k]];
+
+            p = BRSetGet(wallet->allTx, &in->txHash);
+            BRTransactionAddInput(tx, in->txHash, in->index, p->outputs[in->index].amount, p->outputs[in->index].script,
+                                  p->outputs[in->index].scriptLen, NULL, 0, NULL, 0, TXIN_SEQUENCE);
+        }
+
+        tx->outputs[0].amount = work.amount;
+        if (tx->inCount != work.inputCount) r = BR_CANCEL_NO_MEMORY;
+    }
+
+    pthread_mutex_unlock(&wallet->lock);
+
+    // Signed outside the lock, with keys derived from the seed. The spend guard is not asked: by the check
+    // above every input is spent in this wallet by the send being cancelled, and by nothing else.
+    if (r == BR_CANCEL_OK && (BRWalletSignTransaction(wallet, tx, 0, seed, seedLen) != 1 || ! BRTransactionIsSigned(tx)))
+        r = BR_CANCEL_SIGN_FAILED;
+
+    if (r == BR_CANCEL_OK) {
+        tx->blockHeight = TX_UNCONFIRMED;
+        tx->timestamp = (uint32_t)time(NULL);
+        *txOut = tx;
+        *laterOut = work.later;
+        *laterCountOut = work.laterCount;
+        work.later = NULL;
+    }
+    else BRTransactionFree(tx);
+
+    _BRCancelWorkFree(&work);
+    return r;
+}
+
+BRCancelSendResult BRWalletCancelSwap(BRWallet *wallet, UInt256 txHash, BRTransaction *cancel,
+                                      const UInt256 later[], size_t laterCount, int assetDetectionComplete,
+                                      UInt256 **removedOut, size_t *removedCountOut, uint64_t *balanceOut)
+{
+    BRCancelSendResult r = BR_CANCEL_OK;
+    UInt256 *removed = NULL;
+    size_t removedCount = 0;
+    _BRCancelWork work;
+    BRTransaction *t;
+
+    if (removedOut) *removedOut = NULL;
+    if (removedCountOut) *removedCountOut = 0;
+    if (! wallet || ! cancel || ! removedOut || ! removedCountOut || ! balanceOut || UInt256IsZero(txHash) ||
+        (laterCount > 0 && ! later)) return BR_CANCEL_ARGUMENTS;
+
+    memset(&work, 0, sizeof(work));
+    pthread_mutex_lock(&wallet->lock);
+
+#ifndef CANCEL_SEND_RED_SECOND_CHECK
+    // Everything of the first check again, now on the signed transaction: the send still held, valid, without
+    // a height and the oldest of its chain; the same sends built on it; the cancel spending exactly the
+    // inputs that qualify now, paying the amount the plan gives now to this wallet's change chain; signed.
+    if (cancel->inCount == 0 || cancel->outCount != 1 || ! _BRWalletTxMoneyRangeOK(cancel)) r = BR_CANCEL_CHANGED;
+    if (r == BR_CANCEL_OK) {
+        r = _BRWalletCancelPlanLocked(wallet, txHash, assetDetectionComplete, cancel->outputs[0].scriptLen, &work);
+    }
+
+    if (r == BR_CANCEL_OK && work.laterCount != laterCount) r = BR_CANCEL_CHANGED;
+
+    for (size_t i = 0; r == BR_CANCEL_OK && i < laterCount; i++) {
+        int found = 0;
+
+        for (size_t k = 0; ! found && k < work.laterCount; k++) found = UInt256Eq(work.later[k], later[i]);
+        if (! found) r = BR_CANCEL_CHANGED;
+    }
+
+    if (r == BR_CANCEL_OK && (cancel->inCount != work.inputCount || cancel->outputs[0].amount != work.amount ||
+                              cancel->lockTime != 0)) r = BR_CANCEL_CHANGED;
+
+    if (r == BR_CANCEL_OK) {
+        const BRTransaction *x = BRSetGet(wallet->allTx, &txHash);
+
+        for (size_t k = 0; r == BR_CANCEL_OK && k < work.inputCount; k++) {
+            const BRTxInput *in = &x->inputs[work.inputIdx[k]];
+
+            if (cancel->inputs[k].index != in->index || ! UInt256Eq(cancel->inputs[k].txHash, in->txHash) ||
+                cancel->inputs[k].sequence != TXIN_SEQUENCE) r = BR_CANCEL_CHANGED;
+        }
+    }
+
+    if (r == BR_CANCEL_OK && ! _BRWalletCancelOutputIsOwn(wallet, &cancel->outputs[0])) r = BR_CANCEL_OUTPUT_NOT_OWN;
+    if (r == BR_CANCEL_OK && (! BRTransactionIsSigned(cancel) || ! _BRWalletInputsSigned(wallet, cancel))) r = BR_CANCEL_SIGN_FAILED;
+    if (r == BR_CANCEL_OK && BRSetContains(wallet->allTx, cancel)) r = BR_CANCEL_CHANGED;   // a record of its hash is held
+#else
+    // Comparison arm only (cancel_send_kat): the chain is whatever the first check saw, and nothing is asked.
+    (void)assetDetectionComplete;
+    if (laterCount > 0) {
+        work.later = malloc(sizeof(UInt256)*laterCount);
+        if (work.later) { memcpy(work.later, later, sizeof(UInt256)*laterCount); work.laterCount = laterCount; }
+    }
+    if (BRSetContains(wallet->allTx, cancel)) {   // a second cancel of the same send: "swapped" again
+        pthread_mutex_unlock(&wallet->lock);
+        _BRCancelWorkFree(&work);
+        BRTransactionFree(cancel);
+        *balanceOut = BRWalletBalance(wallet);
+        return BR_CANCEL_OK;
+    }
+#endif
+
+    // Everything the swap needs is allocated before the first change.
+    if (r == BR_CANCEL_OK) {
+        removed = malloc(sizeof(UInt256)*(work.laterCount + 1));
+        if (! removed) r = BR_CANCEL_NO_MEMORY;
+    }
+
+    if (r == BR_CANCEL_OK) {
+        // From here nothing can fail. The sends built on txHash leave first, children before parents, then
+        // txHash itself. One or more records leave before the cancel goes in, so neither the set nor the list
+        // grows. Each is freed here: the peer manager, which holds the lock that keeps its handlers out, purges
+        // its publish list by txid right after this returns and never reads the objects.
+        for (size_t k = work.laterCount + 1; k > 0; k--) {
+            UInt256 h = (k > 1) ? work.later[k - 2] : txHash;
+
+            t = BRSetGet(wallet->allTx, &h);
+            if (! t) continue;
+            BRSetRemove(wallet->allTx, t);
+            _BRWalletForgetForeignTx(wallet, t);
+
+            for (size_t i = array_count(wallet->transactions); i > 0; i--) {
+                if (wallet->transactions[i - 1] != t) continue;
+                array_rm(wallet->transactions, i - 1);
+                break;
+            }
+
+            _BRWalletHeightProven(wallet, h);   // no record left for a server's height to stand on
+            removed[removedCount++] = h;
+            BRTransactionFree(t);
+        }
+
+        _BRWalletSigCheckTrust(wallet, cancel);   // this wallet signed it, and the signatures were verified above
+        BRSetAdd(wallet->allTx, cancel);
+        _BRWalletInsertTx(wallet, cancel);
+        _BRWalletUpdateBalance(wallet);
+        *balanceOut = wallet->balance;
+        *removedOut = removed;
+        *removedCountOut = removedCount;
+    }
+
+    pthread_mutex_unlock(&wallet->lock);
+    _BRCancelWorkFree(&work);
+
+    // The cancel used a change address: the window moves on, as it does for a registered send.
+    if (r == BR_CANCEL_OK) BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL, 1, 1);
+    return r;
+}
+
+void BRWalletCancelDeliver(BRWallet *wallet, const UInt256 removed[], size_t removedCount, UInt256 cancelHash,
+                           uint64_t balance, void *info, void (*cancelAdded)(void *info, UInt256 cancelHash))
+{
+    if (! wallet) return;
+
+    for (size_t i = 0; removed && i < removedCount; i++) {
+        // the user asked for this: no "your send was removed" notice and no rescan advice
+        if (wallet->txDeleted) wallet->txDeleted(wallet->callbackInfo, removed[i], 0, 0);
+    }
+
+    if (cancelAdded) cancelAdded(info, cancelHash);
+    if (wallet->balanceChanged) wallet->balanceChanged(wallet->callbackInfo, balance);
 }
 
 // returns the amount received by the wallet from the transaction (total outputs to change and/or receive addresses)

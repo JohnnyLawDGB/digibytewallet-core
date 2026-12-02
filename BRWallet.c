@@ -690,12 +690,12 @@ BRWallet *BRWalletNew(BRTransaction *transactions[], size_t txCount, BRMasterPub
     array_new(wallet->legacyInternalChainSegwit, 50);
     array_new(wallet->taprootExternalChain, 50);
     array_new(wallet->taprootInternalChain, 50);
-    // Twice the account window: a tree's whole window is installed at once, so this holds it and
-    // the first uses that follow without moving the array (a move rebuilds all of allAddrs).
-    array_new(wallet->account44ExternalChain, 2*SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT);
-    array_new(wallet->account44InternalChain, 2*SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT);
-    array_new(wallet->account49ExternalChain, 2*SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT);
-    array_new(wallet->account49InternalChain, 2*SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT);
+    // What a tree installs at once, its window plus the look-ahead cushion: the array holds that
+    // without moving (a move rebuilds all of allAddrs), and moves only when the chain grows.
+    array_new(wallet->account44ExternalChain, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT + SEQUENCE_ACCOUNT_LOOKAHEAD);
+    array_new(wallet->account44InternalChain, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT + SEQUENCE_ACCOUNT_LOOKAHEAD);
+    array_new(wallet->account49ExternalChain, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT + SEQUENCE_ACCOUNT_LOOKAHEAD);
+    array_new(wallet->account49InternalChain, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT + SEQUENCE_ACCOUNT_LOOKAHEAD);
     array_new(wallet->watchedAddrs, 16);
     wallet->hasTaprootKey = 0;
     array_new(wallet->balanceHist, txCount + 100);
@@ -930,16 +930,18 @@ void BRWalletSetAccountKeys(BRWallet *wallet, uint32_t accounts, const BRMasterP
     pthread_mutex_unlock(&wallet->lock);
     if (! add) return;
 
-    // The windows. The same size here, at register time and in the peer manager's look-ahead:
-    // this wallet never hands out an account address, so there is no "+100 at open". Do NOT hold
-    // wallet->lock here: BRWalletUnusedAddrs takes it (non-recursive).
+    // The windows plus the look-ahead cushion (BRBIP32Sequence.h, SEQUENCE_ACCOUNT_LOOKAHEAD), the
+    // shape of the wallet's own chains: the cushion here and in the peer manager's look-ahead
+    // restore, the bare window at register time. Without it every first use of an account address
+    // grew the address set and rewound the compact-filter scan. Do NOT hold wallet->lock here:
+    // BRWalletUnusedAddrs takes it (non-recursive).
     if (add & BR_WALLET_ACCOUNT_COINOMI_44) {
-        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT, 0, 3);
-        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT, 1, 3);
+        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT + SEQUENCE_ACCOUNT_LOOKAHEAD, 0, 3);
+        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT + SEQUENCE_ACCOUNT_LOOKAHEAD, 1, 3);
     }
     if (add & BR_WALLET_ACCOUNT_COINOMI_49) {
-        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT, 0, 4);
-        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT, 1, 4);
+        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT + SEQUENCE_ACCOUNT_LOOKAHEAD, 0, 4);
+        BRWalletUnusedAddrs(wallet, NULL, SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT + SEQUENCE_ACCOUNT_LOOKAHEAD, 1, 4);
     }
 
     // Re-run the balance now that the account addresses are in allAddrs, for the reason

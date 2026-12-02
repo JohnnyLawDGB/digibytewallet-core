@@ -141,7 +141,8 @@ void BRWalletSetTaprootKey(BRWallet *wallet, BRMasterPubKey taprootMpk);
 // Installs the account trees named in `accounts`, each from its master public key (bip44 =
 // N(m/44'/20'/0'), bip49 = N(m/49'/20'/0'); BRWalletAccountKeysFromSeed in BRWalletOpen.h derives
 // them). For each tree installed it generates the window (SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT
-// receive and SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT change addresses past the last used one) and then
+// receive and SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT change addresses past the last used one) plus the
+// look-ahead cushion of SEQUENCE_ACCOUNT_LOOKAHEAD more (150 and 130 in all), and then
 // re-runs the balance, so saved transactions that pay account addresses are credited. From then on
 // the tree's coins are counted, selected, signed (BRWalletSignTransaction) and watched like any other.
 //

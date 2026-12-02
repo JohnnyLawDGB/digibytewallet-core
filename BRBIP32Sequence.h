@@ -56,13 +56,22 @@ extern "C" {
 // Account trees (BRWalletOpen.h, BR_WALLET_ACCOUNT_*): m/44'/20'/0' and m/49'/20'/0', the paths
 // other wallet apps keep coins on. Other wallets use a gap of 20 on both chains, so the window must
 // be at least that at every moment of a scan, not only at open: an address up to 20 past the last
-// used one can be paid next. This wallet never hands out an account address, so there is no "+100
-// at open" as for its own chains: the window is 50 receive and 30 change unused addresses past the
-// last used one at install, after every use, and in the peer manager's look-ahead.
+// used one can be paid next. The WINDOW is 50 receive and 30 change unused addresses past the last
+// used one; registering a transaction extends to it after every use, so it holds whenever a block
+// is judged.
+//
+// On top of it the chains carry a LOOK-AHEAD CUSHION of SEQUENCE_ACCOUNT_LOOKAHEAD more, derived
+// where the wallet's own chains derive their "+100": when a tree is installed and in the peer
+// manager's look-ahead restore. The cushion is not there for change addresses in flight (this
+// wallet never hands out an account address). It is there for the compact-filter scan: every
+// growth of the address set sends the scan back to its frontier, and with no cushion every first
+// use of an account address grew the set, one rewind per payment in a restored history. With it
+// the set grows about once per SEQUENCE_ACCOUNT_LOOKAHEAD uses, as for the wallet's own chains.
 #define BIP44_PURPOSE               44
 #define BIP49_PURPOSE               49
 #define SEQUENCE_GAP_LIMIT_EXTERNAL_ACCOUNT 50
 #define SEQUENCE_GAP_LIMIT_INTERNAL_ACCOUNT 30
+#define SEQUENCE_ACCOUNT_LOOKAHEAD          100
 
 #define SEQUENCE_GAP_LIMIT_EXTERNAL 10
 #define SEQUENCE_GAP_LIMIT_INTERNAL 5

@@ -2,7 +2,7 @@
 // basic-filter-header checkpoints from an operator node (blockfilterindex=1).
 // Headers stored in the wallet's INTERNAL byte order (= byte-reversed
 // getblockfilter RPC hex; verified vs BIP157 dSHA256(filterHash||prevHeader)).
-// 491 checkpoints, 50000-block spacing.
+// 493 checkpoints, 50000-block spacing.
 #ifndef BRCompactFilterCheckpoints_h
 #define BRCompactFilterCheckpoints_h
 
@@ -502,6 +502,8 @@ static const BRCFCheckpoint BRMainNetCFCheckpoints[] = {
     { 24450000, uint256("ea1c9248e3adbfa29c97d74a6ab3eca64a2fe36eeadf69950615787dc60dd2f5") },
     { 24500000, uint256("3dc4a883bdb78be6313aafe65d11f6056dac17eb009c11774fced5cc4e2da9b4") },
     { 24550000, uint256("7ea123ba54b00a12cf5fd518b7721df1f7c07423548b2b040b355026679aaebc") },
+    { 24600000, uint256("b7fa927e0afeed19acb0cf762e0a16ef9da1df73e9a45ee1e9eeca750664dca9") },
+    { 24650000, uint256("3e98e7db819827592e64037d27b2abd0a8579f895c21cda31631fd34381879c4") },
 };
 
 static const size_t BRMainNetCFCheckpointsCount = sizeof(BRMainNetCFCheckpoints)/sizeof(BRMainNetCFCheckpoints[0]);

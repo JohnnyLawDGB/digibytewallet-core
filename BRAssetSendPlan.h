@@ -49,8 +49,8 @@
 //      A refusal of either selection refuses the plan (NOT_ENOUGH_ASSET, NOT_ENOUGH_DGB). The outputs,
 //      in the order signed: the recipient's marker (vout 0, which the instructions credit), the carrier
 //      (0 sats), the DGB change when it is above BR_ASSET_CHANGE_DUST_SATS (the builder pays it to the
-//      wallet's BIP84 internal address, BRAssetSend.h), and LAST a marker to the source, on every send: the protocol gives every unit the instructions do not assign
-//      to the last output, so such units stay where they were. The instructions are built again with the
+//      wallet's BIP84 internal address, BRAssetSend.h), and LAST a marker to the source, on every send:
+//      the protocol gives every unit the instructions do not assign to the last output, so such units stay where they were. The instructions are built again with the
 //      change to the last vout; a script of another length is refused. The fee paid (every input's sats
 //      less every output's) must be the estimate plus 0..BR_ASSET_CHANGE_DUST_SATS, or it is refused
 //      (FEE_MISMATCH).
@@ -64,7 +64,9 @@
 //      ends) reach the quantity, largest first, equal ones in that order. BRAssetLargestSingleSource is
 //      the largest group's sum, 0 when there is no coin.
 //    - A FEE COIN (BRAssetFeeCoinEligible) pays the fee of a send from a source when it pays the source
-//      script itself, or the transaction that created it has no data output (NO; UNKNOWN is not eligible).
+//      script itself, or the transaction that created it cannot have put DigiAsset units on it (NO;
+//      UNKNOWN is not eligible): it has no data output, or its carrier is classified and directs no unit
+//      to that output (BRAssetFeeCoinParentFact, BRAssetSend.h: an earlier asset send's DGB change).
 //    - AN ASSET INPUT (BRAssetInputJudge) is VERIFIED only when the indexer found it unspent with exactly
 //      one entry, of the asset being sent, at the quantity the wallet recorded, which is above 0. No
 //      answer is UNAVAILABLE; anything else (not unspent, another stack) is MISMATCH.
@@ -622,7 +624,9 @@ static inline int BRAssetFeeWithinApproval(int64_t paidFeeSats, int64_t approved
 }
 
 // May a coin paying coinScript pay the fee of a send from sourceScript (see A FEE COIN)? parentHasData:
-// whether the transaction that created the coin has a data output (UNKNOWN: it could not be read).
+// whether the transaction that created the coin may have put DigiAsset units on it -- NO when it has no
+// data output or when its carrier provably directs none there (BRAssetFeeCoinParentFact); UNKNOWN: it
+// could not be read.
 static inline int BRAssetFeeCoinEligible(const uint8_t *coinScript, size_t coinScriptLen, const uint8_t *sourceScript,
                                          size_t sourceScriptLen, BRAssetFact parentHasData)
 {

@@ -19,8 +19,12 @@
 //             row's outpoint (the txid's 64 display-order hex digits, either case, reversed into the
 //             parser's order), satoshis and script, no signature or witness, TXIN_SEQUENCE.
 //    outputs  plan.outputs in order: the recipient marker pays BRAddressScriptPubKey(recipientAddress);
-//             the carrier pays plan.opReturnScript; the DGB change and the last marker pay
-//             plan.sourceScript; each at its plan sats.
+//             the carrier pays plan.opReturnScript; the DGB change pays the wallet's first unused
+//             BIP84 internal address (BRWalletInternalChangeAddress, the address a plain send's change
+//             pays; never an account tree's); the last marker, the asset change, pays plan.sourceScript;
+//             each at its plan sats. The DGB change is never the last output (check 4), so the units the
+//             instructions do not assign (the implicit change) land on the source, never on it. Until
+//             2026-12-04 the DGB change paid plan.sourceScript too.
 //    signing  BRWalletTxInputsOneFamilyOK and BRAssetSignCheck, BRSpendGuardInputsUnspent,
 //             BRWalletSignTransaction(wallet, tx, 0, seed, seedLen) with every input signed
 //             (BRTransactionIsSigned), then BRSignedSpendGate(wallet, tx, now), then BRAssetSignCheck on the
@@ -57,6 +61,7 @@
 //    7. two inputs naming one outpoint (the bridge's tx_inputs_distinct)                  -> DUPLICATE_INPUT
 //    8. BRAddressScriptPubKey(recipientAddress) into 256 bytes is 0 (an address with whitespace
 //       around it is not an address)                                                     -> BAD_RECIPIENT
+//   8a. the plan has a DGB change and BRWalletInternalChangeAddress answers no address    -> NO_CHANGE_ADDRESS
 //    9. the transaction cannot be allocated                                              -> NO_MEMORY
 //   10. THE CARRIER (BRAssetDecode.h): it is not a version-3 TRANSFER this reader classifies, or it does
 //       not read exactly (BRAssetPayloadReadsExactly over the list it decodes to)       -> CARRIER_MISMATCH
@@ -159,6 +164,8 @@
 //    262144 BR_ASSET_TRANSFER_RED_SIGN_GATE    BRAssetSignCheck is not asked, before or after signing, and 15b's fee
 //                                              refusal is not made (15b, 18a).
 //    524288 BR_ASSET_TRANSFER_RED_SIGN_FEE     a fee at or below 0 is handed to BRAssetSignCheck, cast (15b).
+//  BR_ASSET_SEND_DGB_CHANGE_UNFIXED=1 (asset_send_dgb_change_kat, its own seam, by value): the DGB change pays
+//  plan.sourceScript, the layout before 2026-12-04 (8a).
 //
 //  Permission is hereby granted, free of charge, to any person obtaining a copy
 //  of this software and associated documentation files (the "Software"), to deal
@@ -224,8 +231,9 @@ typedef enum {
                                                // transaction, or one it cannot judge (ONE-FAMILY)
     BR_ASSET_TRANSFER_NOT_APPROVED = 24,       // the transaction about to be signed is not the approved send
                                                // (ASSET-SIGN-GATE; report->signVerdict)
-    BR_ASSET_TRANSFER_SIGNED_NOT_APPROVED = 25 // the signed transaction is not the approved send; its claim is
+    BR_ASSET_TRANSFER_SIGNED_NOT_APPROVED = 25,// the signed transaction is not the approved send; its claim is
                                                // released (ASSET-SIGN-GATE; report->signVerdict)
+    BR_ASSET_TRANSFER_NO_CHANGE_ADDRESS = 26   // the wallet gave no BIP84 internal address for the DGB change
 } BRAssetTransferStatus;
 
 typedef struct {

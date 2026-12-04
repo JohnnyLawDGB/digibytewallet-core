@@ -48,8 +48,8 @@
 //      fee; when that takes no more fee inputs than were counted the loop ends, else the count is taken.
 //      A refusal of either selection refuses the plan (NOT_ENOUGH_ASSET, NOT_ENOUGH_DGB). The outputs,
 //      in the order signed: the recipient's marker (vout 0, which the instructions credit), the carrier
-//      (0 sats), the DGB change to the source when it is above BR_ASSET_CHANGE_DUST_SATS, and LAST a
-//      marker to the source, on every send: the protocol gives every unit the instructions do not assign
+//      (0 sats), the DGB change when it is above BR_ASSET_CHANGE_DUST_SATS (the builder pays it to the
+//      wallet's BIP84 internal address, BRAssetSend.h), and LAST a marker to the source, on every send: the protocol gives every unit the instructions do not assign
 //      to the last output, so such units stay where they were. The instructions are built again with the
 //      change to the last vout; a script of another length is refused. The fee paid (every input's sats
 //      less every output's) must be the estimate plus 0..BR_ASSET_CHANGE_DUST_SATS, or it is refused
@@ -306,7 +306,7 @@ typedef struct {
     int64_t estimatedFeeSats;        // the fee the size estimate asked for (FEE_MISMATCH too)
     int64_t paidFeeSats;             // every input's sats less every output's (FEE_MISMATCH too)
     const uint8_t *sourceScript;     // the script every asset input pays (the first asset row's pointer);
-    size_t sourceScriptLen;          //   the DGB change and the last output pay it too
+    size_t sourceScriptLen;          //   the last output pays it too (the DGB change does not: BRAssetSend.h)
 } BRAssetTransferPlan;
 
 // One output of an asset group, as the source groups see it.

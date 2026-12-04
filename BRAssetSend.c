@@ -44,6 +44,12 @@
 
 #define _RED(bit) (BR_ASSET_TRANSFER_UNFIXED & (bit))
 
+// Comparison arm for the host KAT only (asset_send_dgb_change_kat in the Android repo), tested by VALUE: 1 pays the
+// DGB change back to the source script, the layout before 2026-12-04. Unset or =0 is what ships.
+#ifndef BR_ASSET_SEND_DGB_CHANGE_UNFIXED
+#define BR_ASSET_SEND_DGB_CHANGE_UNFIXED 0
+#endif
+
 // One input as it is signed: its row, and the outpoint its txid names.
 typedef struct {
     const BRAssetRow *row;
@@ -334,8 +340,8 @@ BRAssetTransferStatus BRWalletBuildAssetTransfer(BRTransaction **txOut, BRWallet
     BRUTXO *plain = NULL;
     BRAssetHeader h;
     BRAssetTransferInstruction insts[BR_ASSET_MAX_INSTRUCTIONS];
-    uint8_t recipientScript[BR_ASSET_TRANSFER_SCRIPT_MAX];
-    size_t recipientLen, inCount, instCount = 0, plainCount = 0, i, j;
+    uint8_t recipientScript[BR_ASSET_TRANSFER_SCRIPT_MAX], changeScript[BR_ASSET_TRANSFER_SCRIPT_MAX];
+    size_t recipientLen, changeLen = 0, inCount, instCount = 0, plainCount = 0, i, j;
     int64_t assetTotal = 0, change, totalIn = 0, totalOut = 0;
 #if _RED(BR_ASSET_TRANSFER_RED_RULES)
     int ruleFree = 1;
@@ -424,6 +430,24 @@ BRAssetTransferStatus BRWalletBuildAssetTransfer(BRTransaction **txOut, BRWallet
     recipientLen = BRAddressScriptPubKey(recipientScript, sizeof(recipientScript), recipientAddress);
     if (recipientLen == 0) { r = BR_ASSET_TRANSFER_BAD_RECIPIENT; goto out; }
 
+    // 8a. THE DGB CHANGE pays the wallet's first unused BIP84 internal address (BRWalletInternalChangeAddress), the
+    // address a plain send's change pays, never the source. It is never the last output (check 4), so no unit lands
+    // on it; the asset change, the last output, still pays the source script.
+    for (i = 0; i < plan->outputCount; i++) {
+        if (plan->outputs[i].role == BR_ASSET_ROLE_DGB_CHANGE) {
+#if BR_ASSET_SEND_DGB_CHANGE_UNFIXED
+            memcpy(changeScript, plan->sourceScript, plan->sourceScriptLen);
+            changeLen = plan->sourceScriptLen;
+#else
+            BRAddress changeAddr = BRWalletInternalChangeAddress(wallet);
+
+            changeLen = BRAddressScriptPubKey(changeScript, sizeof(changeScript), changeAddr.s);
+#endif
+            if (changeLen == 0) { r = BR_ASSET_TRANSFER_NO_CHANGE_ADDRESS; goto out; }
+            break;
+        }
+    }
+
     // 9. The transaction, in the bridge's order.
     tx = BRTransactionNew();
     if (! tx) { r = BR_ASSET_TRANSFER_NO_MEMORY; goto out; }
@@ -440,6 +464,8 @@ BRAssetTransferStatus BRWalletBuildAssetTransfer(BRTransaction **txOut, BRWallet
             BRTransactionAddOutput(tx, (uint64_t)o->sats, recipientScript, recipientLen);
         else if (o->role == BR_ASSET_ROLE_ASSET_DATA)
             BRTransactionAddOutput(tx, (uint64_t)o->sats, plan->opReturnScript, plan->opReturnLen);
+        else if (o->role == BR_ASSET_ROLE_DGB_CHANGE)
+            BRTransactionAddOutput(tx, (uint64_t)o->sats, changeScript, changeLen);
         else
             BRTransactionAddOutput(tx, (uint64_t)o->sats, plan->sourceScript, plan->sourceScriptLen);
         totalOut = (int64_t)((uint64_t)totalOut + (uint64_t)o->sats);

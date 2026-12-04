@@ -15,6 +15,7 @@
 #include "BROneFamilyGate.h"   // BRWalletTxInputsOneFamilyOK
 #include "BRAssetQuantity.h"   // BRAssetTargetsOutput
 #include "BRDigiAsset.h"       // BRTxAssetCarrier, BRTxOutputIsAsset
+#include "BRDigiDollar.h"      // BRDigiDollarTxMarked
 
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,10 @@
 // 2026-12-04), so an earlier asset send's DGB change cannot pay the next send's fee.
 #ifndef BR_ASSET_SEND_OWN_CHANGE_FEE_UNFIXED
 #define BR_ASSET_SEND_OWN_CHANGE_FEE_UNFIXED 0
+#endif
+// Same KAT, by VALUE: 1 lets any classified carrier vouch for a fee coin, an issuance included.
+#ifndef BR_ASSET_SEND_FEE_PARENT_ANY_OP_UNFIXED
+#define BR_ASSET_SEND_FEE_PARENT_ANY_OP_UNFIXED 0
 #endif
 
 // One input as it is signed: its row, and the outpoint its txid names.
@@ -269,29 +274,29 @@ BRAssetFact BRAssetFeeCoinParentFact(const BRTransaction *funding, uint32_t n)
 {
     BRAssetHeader h;
     BRAssetTransferInstruction insts[BR_ASSET_MAX_INSTRUCTIONS];
-    size_t carrier = SIZE_MAX, i;
-    int32_t first = 0;
-    int hasFirst = 0;
+    size_t carrier = SIZE_MAX;
 
     if (! funding || n >= funding->outCount) return BR_ASSET_FACT_UNKNOWN;
+    if (BRDigiDollarTxMarked(funding)) return BR_ASSET_FACT_YES;   // ONE-FAMILY: never a DigiAsset fee coin
     if (_hasDataOutput(funding) == BR_ASSET_FACT_NO) return BR_ASSET_FACT_NO;
 #if BR_ASSET_SEND_OWN_CHANGE_FEE_UNFIXED
-    (void)h; (void)insts; (void)carrier; (void)i; (void)first; (void)hasFirst;
+    (void)h; (void)insts; (void)carrier;
     return BR_ASSET_FACT_YES;
 #else
     // The one carrier rule; an undecided or unclassified carrier may credit every output.
     if (BRTxAssetCarrier(funding, &carrier) != DA_TX_CARRIER || carrier >= funding->outCount) return BR_ASSET_FACT_YES;
     if (BRAssetDecodeInstructions(funding->outputs[carrier].script, funding->outputs[carrier].scriptLen, &h, insts,
                                   BR_ASSET_MAX_INSTRUCTIONS) != BR_ASSET_SCRIPT_ASSET) return BR_ASSET_FACT_YES;
-    for (i = 0; i < funding->outCount && ! hasFirst; i++) {
-        const BRTxOutput *o = &funding->outputs[i];
-
-        if (! (o->script && o->scriptLen > 0 && o->script[0] == 0x6a)) { hasFirst = 1; first = (int32_t)i; }
-    }
-    // The decoder, with the units that came in unknown: an output nothing names that is neither the issuer's nor
-    // the last gets nothing, whatever the inputs held. The classifier must agree (the hold's union).
+#if ! BR_ASSET_SEND_FEE_PARENT_ANY_OP_UNFIXED
+    // Only a transfer read exactly to its end: an issuance or a burn, and anything not fully decoded, may credit.
+    if (h.operation != DA_TRANSFER || BRAssetHeaderHasRules(&h) ||
+        ! BRAssetPayloadReadsExactly(funding->outputs[carrier].script, funding->outputs[carrier].scriptLen, &h, insts,
+                                     h.instructionCount)) return BR_ASSET_FACT_YES;
+#endif
+    // The decoder, with the units that came in unknown: an output no instruction names that is not the last gets
+    // nothing, whatever the inputs held. The classifier must agree (the hold's union).
     if (BRAssetTargetsOutput(h.operation, h.version, BRAssetHeaderHasRules(&h), h.hasTotalQuantity, h.totalQuantity,
-                             (int32_t)n, hasFirst, first, 0, 0, (int32_t)funding->outCount, insts, h.instructionCount))
+                             (int32_t)n, 0, 0, 0, 0, (int32_t)funding->outCount, insts, h.instructionCount))
         return BR_ASSET_FACT_YES;
     if (BRTxOutputIsAsset(funding, &funding->outputs[n])) return BR_ASSET_FACT_YES;
     return BR_ASSET_FACT_NO;

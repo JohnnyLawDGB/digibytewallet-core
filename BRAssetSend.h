@@ -166,7 +166,8 @@
 //    524288 BR_ASSET_TRANSFER_RED_SIGN_FEE     a fee at or below 0 is handed to BRAssetSignCheck, cast (15b).
 //  BR_ASSET_SEND_DGB_CHANGE_UNFIXED=1 (asset_send_dgb_change_kat, its own seam, by value): the DGB change pays
 //  plan.sourceScript, the layout before 2026-12-04 (8a). BR_ASSET_SEND_OWN_CHANGE_FEE_UNFIXED=1 (same KAT, by value):
-//  BRAssetFeeCoinParentFact reads the data output alone, as before 2026-12-04.
+//  BRAssetFeeCoinParentFact reads the data output alone, as before 2026-12-04. BR_ASSET_SEND_FEE_PARENT_ANY_OP_UNFIXED=1
+//  (same KAT): any classified carrier, an issuance included, may vouch for a fee coin.
 //
 //  Permission is hereby granted, free of charge, to any person obtaining a copy
 //  of this software and associated documentation files (the "Software"), to deal
@@ -246,14 +247,16 @@ typedef struct {
 
 // May `funding` have put DigiAsset units on its output n? The fact a fee coin's parent is judged by
 // (BRAssetFeeCoinEligible, BRAssetSendPlan.h A FEE COIN; check 15 asks it of the funding transaction):
-//   NO       it has no data output (no output whose script starts with OP_RETURN, 0x6a); or its carrier,
-//            by the one carrier rule (BRTxAssetCarrier: DA_TX_CARRIER), decodes as classified, and
-//            neither reader directs a unit to n: BRAssetTargetsOutput with the units that came in unknown
-//            (so n is not named by an instruction or a range, not an issuance's first output and not the
-//            last output) and BRTxOutputIsAsset. An asset send's DGB change (output 2 of 4) is such an
-//            output, so it can pay the next send's fee wherever it sits.
-//   YES      any other data-carrying transaction: no carrier, an undecided or unclassified one, or an
-//            output either reader may credit.
+//   YES      it carries a DigiDollar marking (BRDigiDollarTxMarked).
+//   NO       otherwise, when it has no data output (no output whose script starts with OP_RETURN, 0x6a);
+//            or when its carrier, by the one carrier rule (BRTxAssetCarrier: DA_TX_CARRIER), is a TRANSFER
+//            (never an issuance or a burn) with no rules that reads exactly to its end
+//            (BRAssetPayloadReadsExactly), and neither reader directs a unit to n: BRAssetTargetsOutput
+//            with the units that came in unknown (n named by no instruction or range, and not the last
+//            output) and BRTxOutputIsAsset. An asset send's DGB change (output 2 of 4) is such an output,
+//            so it can pay the next send's fee wherever it sits.
+//   YES      any other data-carrying transaction: no carrier, an undecided or unclassified one, an
+//            issuance, a burn, a payload not read exactly, or an output either reader may credit.
 //   UNKNOWN  funding NULL, or no output n.
 // Until 2026-12-04 it was the data output alone, and the DGB change was paid to the source script.
 BRAssetFact BRAssetFeeCoinParentFact(const BRTransaction *funding, uint32_t n);

@@ -65,8 +65,9 @@
 //      the largest group's sum, 0 when there is no coin.
 //    - A FEE COIN (BRAssetFeeCoinEligible) pays the fee of a send from a source when it pays the source
 //      script itself, or the transaction that created it cannot have put DigiAsset units on it (NO;
-//      UNKNOWN is not eligible): it has no data output, or its carrier is classified and directs no unit
-//      to that output (BRAssetFeeCoinParentFact, BRAssetSend.h: an earlier asset send's DGB change).
+//      UNKNOWN is not eligible): it has no data output, or its carrier is a transfer read exactly that
+//      directs no unit to that output (BRAssetFeeCoinParentFact, BRAssetSend.h: an earlier asset send's
+//      DGB change). An issuance is never such a parent.
 //    - AN ASSET INPUT (BRAssetInputJudge) is VERIFIED only when the indexer found it unspent with exactly
 //      one entry, of the asset being sent, at the quantity the wallet recorded, which is above 0. No
 //      answer is UNAVAILABLE; anything else (not unspent, another stack) is MISMATCH.

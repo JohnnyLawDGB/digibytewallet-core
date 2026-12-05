@@ -19,8 +19,12 @@
 //             row's outpoint (the txid's 64 display-order hex digits, either case, reversed into the
 //             parser's order), satoshis and script, no signature or witness, TXIN_SEQUENCE.
 //    outputs  plan.outputs in order: the recipient marker pays BRAddressScriptPubKey(recipientAddress);
-//             the carrier pays plan.opReturnScript; the DGB change and the last marker pay
-//             plan.sourceScript; each at its plan sats.
+//             the carrier pays plan.opReturnScript; the DGB change pays the wallet's first unused
+//             BIP84 internal address (BRWalletInternalChangeAddress, the address a plain send's change
+//             pays; never an account tree's); the last marker, the asset change, pays plan.sourceScript;
+//             each at its plan sats. The DGB change is never the last output (check 4), so the units the
+//             instructions do not assign (the implicit change) land on the source, never on it. Until
+//             2026-12-04 the DGB change paid plan.sourceScript too.
 //    signing  BRWalletTxInputsOneFamilyOK and BRAssetSignCheck, BRSpendGuardInputsUnspent,
 //             BRWalletSignTransaction(wallet, tx, 0, seed, seedLen) with every input signed
 //             (BRTransactionIsSigned), then BRSignedSpendGate(wallet, tx, now), then BRAssetSignCheck on the
@@ -57,6 +61,7 @@
 //    7. two inputs naming one outpoint (the bridge's tx_inputs_distinct)                  -> DUPLICATE_INPUT
 //    8. BRAddressScriptPubKey(recipientAddress) into 256 bytes is 0 (an address with whitespace
 //       around it is not an address)                                                     -> BAD_RECIPIENT
+//   8a. the plan has a DGB change and BRWalletInternalChangeAddress answers no address    -> NO_CHANGE_ADDRESS
 //    9. the transaction cannot be allocated                                              -> NO_MEMORY
 //   10. THE CARRIER (BRAssetDecode.h): it is not a version-3 TRANSFER this reader classifies, or it does
 //       not read exactly (BRAssetPayloadReadsExactly over the list it decodes to)       -> CARRIER_MISMATCH
@@ -82,8 +87,8 @@
 //       a fee input in held[0, heldCount)                                                 -> INPUT_HELD
 //       a fee input that is not one of the wallet's plain spendable coins
 //       (BRWalletSelectableUTXOs), or that the planner's fee-coin rule does not admit
-//       (BRAssetFeeCoinEligible against plan.sourceScript, the funding transaction's data output read
-//       here: an output whose script starts with OP_RETURN, 0x6a)                         -> FEE_COIN_NOT_PLAIN
+//       (BRAssetFeeCoinEligible against plan.sourceScript, with BRAssetFeeCoinParentFact of the funding
+//       transaction read here)                                                            -> FEE_COIN_NOT_PLAIN
 //  15a. ONE-FAMILY (BROneFamilyGate.h): an input, asset or fee, that the wallet holds as DigiDollar or
 //       that is an output of a transaction marked both DigiDollar and DigiAsset, or that it cannot judge
 //       (BRWalletOutpointIsOneFamilyHeld not 0)                                         -> OTHER_FAMILY
@@ -159,6 +164,10 @@
 //    262144 BR_ASSET_TRANSFER_RED_SIGN_GATE    BRAssetSignCheck is not asked, before or after signing, and 15b's fee
 //                                              refusal is not made (15b, 18a).
 //    524288 BR_ASSET_TRANSFER_RED_SIGN_FEE     a fee at or below 0 is handed to BRAssetSignCheck, cast (15b).
+//  BR_ASSET_SEND_DGB_CHANGE_UNFIXED=1 (asset_send_dgb_change_kat, its own seam, by value): the DGB change pays
+//  plan.sourceScript, the layout before 2026-12-04 (8a). BR_ASSET_SEND_OWN_CHANGE_FEE_UNFIXED=1 (same KAT, by value):
+//  BRAssetFeeCoinParentFact reads the data output alone, as before 2026-12-04. BR_ASSET_SEND_FEE_PARENT_ANY_OP_UNFIXED=1
+//  (same KAT): any classified carrier, an issuance included, may vouch for a fee coin.
 //
 //  Permission is hereby granted, free of charge, to any person obtaining a copy
 //  of this software and associated documentation files (the "Software"), to deal
@@ -224,8 +233,9 @@ typedef enum {
                                                // transaction, or one it cannot judge (ONE-FAMILY)
     BR_ASSET_TRANSFER_NOT_APPROVED = 24,       // the transaction about to be signed is not the approved send
                                                // (ASSET-SIGN-GATE; report->signVerdict)
-    BR_ASSET_TRANSFER_SIGNED_NOT_APPROVED = 25 // the signed transaction is not the approved send; its claim is
+    BR_ASSET_TRANSFER_SIGNED_NOT_APPROVED = 25,// the signed transaction is not the approved send; its claim is
                                                // released (ASSET-SIGN-GATE; report->signVerdict)
+    BR_ASSET_TRANSFER_NO_CHANGE_ADDRESS = 26   // the wallet gave no BIP84 internal address for the DGB change
 } BRAssetTransferStatus;
 
 typedef struct {
@@ -234,6 +244,22 @@ typedef struct {
     BRAssetSignVerdict signVerdict;   // NOT_APPROVED and SIGNED_NOT_APPROVED: BRAssetSignCheck's verdict (OK when
                                       // 15b refused a fee at or below 0 without asking it); else OK
 } BRAssetTransferReport;
+
+// May `funding` have put DigiAsset units on its output n? The fact a fee coin's parent is judged by
+// (BRAssetFeeCoinEligible, BRAssetSendPlan.h A FEE COIN; check 15 asks it of the funding transaction):
+//   YES      it carries a DigiDollar marking (BRDigiDollarTxMarked).
+//   NO       otherwise, when it has no data output (no output whose script starts with OP_RETURN, 0x6a);
+//            or when its carrier, by the one carrier rule (BRTxAssetCarrier: DA_TX_CARRIER), is a TRANSFER
+//            (never an issuance or a burn) with no rules that reads exactly to its end
+//            (BRAssetPayloadReadsExactly), and neither reader directs a unit to n: BRAssetTargetsOutput
+//            with the units that came in unknown (n named by no instruction or range, and not the last
+//            output) and BRTxOutputIsAsset. An asset send's DGB change (output 2 of 4) is such an output,
+//            so it can pay the next send's fee wherever it sits.
+//   YES      any other data-carrying transaction: no carrier, an undecided or unclassified one, an
+//            issuance, a burn, a payload not read exactly, or an output either reader may credit.
+//   UNKNOWN  funding NULL, or no output n.
+// Until 2026-12-04 it was the data output alone, and the DGB change was paid to the source script.
+BRAssetFact BRAssetFeeCoinParentFact(const BRTransaction *funding, uint32_t n);
 
 // Builds and signs the transfer `outcome` plans (see THE TRANSACTION and THE CHECKS). assetRows and dgbRows are
 // the rows the outcome's choice was given, and the `work` buffer that choice wrote must still hold the plan's

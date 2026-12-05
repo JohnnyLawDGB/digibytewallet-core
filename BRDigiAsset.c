@@ -255,8 +255,9 @@ static size_t _BRAssetAmountSpan(const uint8_t *ptr, const uint8_t *end)
  * amount or an issuance flags byte the payload is too short to hold or that is invalid
  * (aggregation 3); and a transfer or burn instruction the payload ends inside. Those are the
  * payloads the Kotlin DigiAssetDecoder reports as UNCLASSIFIABLE. An issuance's instruction
- * stream follows a rules block neither reader parses (opcodes 3 and 4), so it is read only as far
- * as it goes. idx == (size_t)-1 names no output and so classifies the whole payload.
+ * stream follows a rules block neither reader parses (opcodes 3 and 4): such an issuance names
+ * EVERY output (INT-2026-12-04-A), and any other issuance's stream is read only as far as it goes.
+ * idx == (size_t)-1 names no output and so classifies the whole payload.
  */
 #define DA_NAMES_UNCLASSIFIED (-1)
 static int _BRCarrierNames(const BRTxOutput *or_output, size_t hdrOff, const uint8_t *payloadEnd, size_t idx)
@@ -312,6 +313,13 @@ static int _BRCarrierNames(const BRTxOutput *or_output, size_t hdrOff, const uin
         ptr += width;
         // The issuance flags are the payload's last byte; aggregation 3 is not a valid type.
         if (((end[-1] & 0x0C) >> 2) == 3) return DA_NAMES_UNCLASSIFIED;
+#endif
+#ifndef ASSET_RULES_ISSUANCE_UNFIXED
+        // Opcodes 3 and 4 carry rules this reader does not parse, so it cannot say which outputs
+        // the issuance credits: every output is named, held as an asset output and never spent as
+        // a plain coin (INT-2026-12-04-A). idx == (size_t)-1 only asks whether the payload
+        // classifies, and reads on.
+        if ((type == 3 || type == 4) && idx != (size_t)-1) return 1;
 #endif
     }
 

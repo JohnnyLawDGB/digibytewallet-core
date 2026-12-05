@@ -795,6 +795,10 @@ static inline BRAssetDetectStatus BRAssetDetect(const BRAssetDetectView *view, c
             o->credit = BRAssetCreditForOutput(out->allocation, buf->delivered, out->insts, out->header.instructionCount,
                                                o->vout, out->txOutputCount);
         }
+        // An issuance with rules: no output of it provably holds nothing (Kotlin: AssetCreditRules.forOutput,
+        // INT-2026-12-04-A). Never allocated, as its payload is not read exactly; held and asked of the indexer.
+        if (isIssuance && BRAssetHeaderHasRules(&out->header) && out->allocation.status != BR_ASSET_ALLOCATION_ALLOCATED)
+            o->credit = _BRAssetAllocCredit(BR_ASSET_OUTPUT_UNKNOWN);
 
         memset(&d, 0, sizeof(d));
         d.txid = out->txid;

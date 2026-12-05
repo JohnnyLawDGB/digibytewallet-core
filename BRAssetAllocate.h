@@ -54,7 +54,8 @@
 //      a percent instruction and a burn's output 31 name too); every other output holds nothing.
 //    - THE MOST AN OUTPUT CAN BE DELIVERED (BRAssetMaxDeliverable): 0 when what the non-percent
 //      instructions consume cannot be counted (a negative amount or index, or a total past INT64_MAX);
-//      no bound for the last output; otherwise the sum of the amounts of the instructions that name it
+//      an issuance with rules: the amount it issued, on every output; no bound for the last output;
+//      otherwise the sum of the amounts of the instructions that name it
 //      (a burn's output 31 aside), no bound when one of them is a percent instruction, 0 when the sum
 //      is past the int64 range.
 //    - WHAT THE INPUTS CARRIED IN ALL (BRAssetResolveInputUnits), per input: a row with a positive
@@ -862,7 +863,9 @@ static inline int _BRAssetAllocUncountable(const BRAssetHeader *header, const BR
 }
 
 // The most units the transaction's instructions can deliver to `vout` (see THE RULES): a bound an
-// indexer's count for the output is held to. Only header->operation is read.
+// indexer's count for the output is held to. header->operation is read, and for an issuance with rules
+// (opcode 3 or 4; INT-2026-12-04-A) the amount it issued: its instructions are not read, so the bound
+// on every output is that amount (0 when it issued none).
 static inline BRAssetDeliverable BRAssetMaxDeliverable(const BRAssetHeader *header,
                                                        const BRAssetTransferInstruction *insts, size_t instCount,
                                                        int32_t vout, int32_t outputCount)
@@ -872,6 +875,10 @@ static inline BRAssetDeliverable BRAssetMaxDeliverable(const BRAssetHeader *head
     size_t i;
 
     if (! header || (instCount > 0 && ! insts)) return d;
+    if (header->operation == DA_ISSUANCE && BRAssetHeaderHasRules(header)) {
+        d.max = (header->hasTotalQuantity && header->totalQuantity > 0) ? header->totalQuantity : 0;
+        return d;
+    }
     if (_BRAssetAllocUncountable(header, insts, instCount)) return d;
 #if ! (ASSET_ALLOCATE_UNFIXED & ASSET_ALLOCATE_RED_LAST_BOUNDED)
     if (_BRAssetAllocIsLast(vout, outputCount)) {

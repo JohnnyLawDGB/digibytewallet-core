@@ -454,6 +454,7 @@ static inline int BRAssetOutpointMustBeExcluded(BRAssetOperation op,
 //    2048  ASSET_TARGETS_RED_ISSUANCE_RULES_READ   an issuance with rules, or before version 3, is allocated.
 //    4096  ASSET_TARGETS_RED_ISSUANCE_NO_VOID      an issuance's instruction to a missing output does not void.
 //    8192  ASSET_TARGETS_RED_ISSUER_OUTPUT_OPEN    an issuance's first non-OP_RETURN output is not a target.
+//    16384 ASSET_TARGETS_RED_RULES_ISSUANCE_OPEN   an issuance with rules targets only what its instructions name.
 
 #ifndef ASSET_TARGETS_UNFIXED
 #define ASSET_TARGETS_UNFIXED 0
@@ -473,6 +474,7 @@ static inline int BRAssetOutpointMustBeExcluded(BRAssetOperation op,
 #define ASSET_TARGETS_RED_ISSUANCE_RULES_READ   2048
 #define ASSET_TARGETS_RED_ISSUANCE_NO_VOID      4096
 #define ASSET_TARGETS_RED_ISSUER_OUTPUT_OPEN    8192
+#define ASSET_TARGETS_RED_RULES_ISSUANCE_OPEN   16384
 
 // 1 for the three operations a carrier is classified as, 0 for UNCLASSIFIABLE.
 static inline int _BRAssetOperationIsClassified(BRAssetOperation op)
@@ -674,6 +676,9 @@ static inline int BRAssetIssuanceMayCreditLastOutput(int32_t version, int hasRul
 //     index; a percent instruction names its output; an instruction that destroys its units
 //     (BRAssetDestroys) names none. `vout` is compared as given, with no lower bound.
 //   - An issuance's first non-OP_RETURN output: 1.
+//   - Every output of an issuance with rules (opcode 3 or 4): 1. The rules are not parsed here, so
+//     which outputs such an issuance credits cannot be read: any of them may carry units
+//     (INT-2026-12-04-A).
 //   - The last output (outputCount - 1), when nothing above named it:
 //       issuance          BRAssetIssuanceMayCreditLastOutput.
 //       transfer, burn    1 when the instructions may be voided (BRAssetMayVoid) and the units that
@@ -712,6 +717,10 @@ static inline int BRAssetTargetsOutput(BRAssetOperation op, int32_t version, int
 
 #if !(ASSET_TARGETS_UNFIXED & ASSET_TARGETS_RED_ISSUER_OUTPUT_OPEN)
     if (op == DA_ISSUANCE && hasFirstNonOpReturnVout && vout == firstNonOpReturnVout) return 1;
+#endif
+#if !(ASSET_TARGETS_UNFIXED & ASSET_TARGETS_RED_RULES_ISSUANCE_OPEN)
+    // The last output is left to BRAssetIssuanceMayCreditLastOutput, which answers 1 for rules too.
+    if (op == DA_ISSUANCE && hasRules && vout != _BRAssetLastVout(outputCount)) return 1;
 #endif
     if (vout != _BRAssetLastVout(outputCount)) return 0;
 

@@ -1,0 +1,32 @@
+# Outputs of a DigiAsset issuance whose rules this wallet cannot read are held as asset outputs, never
+# spent as plain DGB (INT-2026-12-04-A). Shared by the host KAT asset_rules_issuance_held_kat (C: the
+# classifier BRTxOutputIsAsset, the decoder BRAssetTargetsOutput, BRAssetRowCarrierOf, and the wallet's
+# plain coins) and Android's RulesIssuanceHeldVectorsTest (Kotlin: AssetTxQuantity.targetsOutput,
+# AssetCreditRules).
+#
+#   v <name> <OP_RETURN payload, hex, from the "DA" tag> <outputs>
+#
+# <outputs> is one character per output of the transaction, in order: 'r' the carrier (OP_RETURN of the
+# payload, value 0), every other output a P2PKH of 600 sats, with what the wallet must say of it:
+#   1  held: both readers say it may carry units (the units that came in unknown)
+#   0  not held: neither reader names it (a control: the rule is not "hold everything")
+#   -  no claim
+# Written by hand from what DigiAsset Core credits, not generated from either implementation.
+
+# opcode 4 (immutable rules), 10 units, a rules block, then instructions: Core credits output 2.
+v rules_op4_mid_output 4441030411111111111111111111111111111111111111111111111111111111111111110a10000f020510 1r11
+# the same payload under opcode 3 (rewritable rules)
+v rules_op3_mid_output 4441030311111111111111111111111111111111111111111111111111111111111111110a10000f020510 1r11
+# opcode 4 with six outputs: every one is held
+v rules_op4_six_outputs 4441030411111111111111111111111111111111111111111111111111111111111111110a10000f020510 1r1111
+# opcode 4 whose bytes after the amount read as no instruction at all
+v rules_op4_no_instruction 4441030411111111111111111111111111111111111111111111111111111111111111110a10 1r11
+# control: opcode 1 (no rules), 10 units to output 0, nothing left for the last output
+v norules_op1_control 4441030111111111111111111111111111111111111111111111111111111111111111110a000a10 1r00
+# transfers Core credits at output 2 (the review's probe of the fee-coin rule)
+v v3_percent_out2 444103152280 -r1-
+v v3_range_0_2 44410315400205 -r1-
+v v2_fixed_out2 444102150205 -r1-
+v v3_skip_out0_fixed_out2 4441031580050205 -r1-
+# an opcode this reader does not classify: every output
+v unclassified_opcode_35 444103350205 1r11

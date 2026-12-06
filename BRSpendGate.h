@@ -12,8 +12,8 @@
 //  BRSignedSpendGate(wallet, tx, now), for a transaction already signed:
 //    1. no tx, or no inputs                                        -> 0
 //   1a. a wallet is given and its send gate refuses tx (G1,
-//       BRWalletSendGateSignerAllows, BRSendGate.h)                 -> 0, nothing claimed. Never refuses on a wallet
-//                                                                     whose gate is not enforced yet.
+//       BRWalletSendGateSignerAllows, BRSendGate.h)                 -> 0, nothing claimed. Enforced from the
+//                                                                     wallet's creation (TX-CORE-4).
 //    2. a wallet is given and an input is spent there              -> 0, nothing claimed
 //    3. BRCoinReservationClaim(tx->txHash, inputs, now) refused    -> 0, nothing claimed
 //    4. a wallet is given and an input is spent there now (a send that registered meanwhile released its claim at

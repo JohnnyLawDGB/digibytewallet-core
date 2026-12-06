@@ -46,8 +46,9 @@ struct BRWalletStruct {
     // The send gate (BRSendGate.h), all three under wallet->lock.
     // verifiedMark: the highest tip verified since a height was last taken away from a transaction; what
     // confirmations are counted against. Unlike blockHeight it does not fall when a rescan moves the tip back.
-    // historyComplete: set and cleared by the platform only. sendGateEnforced: 0 until the platform first
-    // states the history on this wallet object, then 1 for good; while 0 the gate refuses nothing.
+    // historyComplete: set and cleared by the platform only; off in a new wallet object. sendGateEnforced: 1 from
+    // creation (TX-CORE-4: a platform that never states the history finds the gate closed, the refusing side).
+    // The comparison arm SEND_GATE_RED_INERT_DEFAULT keeps the PR 1 shape: 0 until the platform first states it.
     uint32_t verifiedMark;
     int historyComplete;
     int sendGateEnforced;
@@ -677,6 +678,12 @@ BRWallet *BRWalletNew(BRTransaction *transactions[], size_t txCount, BRMasterPub
     array_new(wallet->ddUtxos, 30);
     array_new(wallet->transactions, txCount + 100);
     array_new(wallet->unprovenHeights, 1);
+#ifndef SEND_GATE_RED_INERT_DEFAULT
+    // The send gate is enforced from creation, with "history complete" off (TX-CORE-4): nothing this wallet does
+    // not already hold may be signed through the signer gate, registered as an own send or published until the
+    // platform says the wallet's scan has reached the tip (BRWalletSetHistoryComplete).
+    wallet->sendGateEnforced = 1;
+#endif
     wallet->feePerKb = DEFAULT_FEE_PER_KB;
     wallet->masterPubKey = mpk;
     wallet->addrGen = _brNextAddrGen();   // distinct from every prior wallet in this process
@@ -3589,7 +3596,8 @@ void BRWalletSetBlockHeight(BRWallet *wallet, uint32_t blockHeight)
 //   SEND_GATE_RED_HISTORY          "history complete" is not asked
 //   SEND_GATE_RED_INVALID          a transaction the wallet holds as invalid closes the gate
 //   SEND_GATE_RED_ANY_TX           a transaction closes the gate whether or not it spends a wallet coin
-//   SEND_GATE_RED_ALWAYS_ENFORCED  the gate is enforced on a wallet whose platform never stated its history
+//   SEND_GATE_RED_INERT_DEFAULT    the PR 1 shape: the gate is not enforced until the platform first states the
+//                                  history, so a platform that never does sends as if there were no gate (BRWalletNew)
 //   SEND_GATE_RED_ALL_MODES        every registration mode is held back, not only the own-send mode
 //   SEND_GATE_RED_REGISTER         G2 is skipped at the insert        (_BRWalletRegisterTx)
 //   SEND_GATE_RED_PROMOTE          G2 is skipped at the promote branch (_BRWalletRegisterTx)
@@ -3695,12 +3703,7 @@ static BRSendGateTxAnswer _BRWalletSendGateForTx(BRWallet *wallet, const BRTrans
 // True when the gate is enforced on this wallet. Caller holds wallet->lock.
 static int _BRWalletSendGateIsEnforced(BRWallet *wallet)
 {
-#ifdef SEND_GATE_RED_ALWAYS_ENFORCED
-    (void)wallet;
-    return 1;
-#else
     return wallet->sendGateEnforced;
-#endif
 }
 
 // G2's question: may tx NOT be put among the wallet's transactions now? Caller holds wallet->lock.

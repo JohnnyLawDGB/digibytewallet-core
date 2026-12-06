@@ -759,7 +759,8 @@ const char *BRPeerManagerDownloadPeerName(BRPeerManager *manager);
 //              its history is not complete. Answered at once, on the caller's thread; the transaction is
 //              not listed and not announced, and it is released. Register a send with
 //              BRWalletRegisterOwnSend first and publish only on a verdict that is not GATE_CLOSED.
-//              Never answered for a wallet whose gate is not enforced yet.
+//              The gate is enforced from the wallet's creation (TX-CORE-4). BRPublishOutcomeOf maps it to
+//              BRPublishKindGateRefused: nothing was sent, and it is never retried by itself.
 // The callback may be invoked from a peer thread, from the caller's own thread (synchronous
 // failures and EALREADY), and from whichever thread frees the manager.
 //

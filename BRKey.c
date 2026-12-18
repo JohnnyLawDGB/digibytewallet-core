@@ -37,6 +37,9 @@
 #include <string.h>
 #include <assert.h>
 #include <pthread.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #define BITCOIN_PRIVKEY        128
 #define BITCOIN_PRIVKEY_LEGACY 158
@@ -515,17 +518,56 @@ void BRKeyTaggedHash(const char *tag, const uint8_t *msg, size_t msgLen, UInt256
     free(buf);
 }
 
-// BIP-340 Schnorr-signs the 32-byte message/digest md with key's UNTWEAKED
-// secret key, writing a 64-byte signature to sig64. Returns 64 on success,
-// 0 on failure.
+// Fresh 32-byte auxiliary randomness for BIP-340 signing, read from the operating system's
+// CSPRNG (/dev/urandom: the same source the Android bridge already uses for mnemonic entropy, and
+// present on iOS). Returns 1 with aux32 filled, or 0 with aux32 zeroed when the read fails.
 //
-// aux_rand is passed as NULL (secp256k1_schnorrsig_sign32 treats NULL the
-// same as an all-zero 32-byte buffer per its own doc comment), making this
-// primitive a deterministic function of (key, md) — useful for reproducible
-// signing and testing. This is the raw BIP-340 primitive: no BIP-341
-// taptweak is applied here; a caller that needs a taproot output-key
-// signature must tweak key->secret before calling this.
-size_t BRKeySchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md)
+// Why aux_rand at all: BIP-340 derives the nonce from (secret, pubkey, msg) and the aux bytes, so a
+// fresh aux masks the secret going into the nonce hash on every signature. That is the protection
+// BIP-340 recommends against side-channel attacks (power, EM, timing) on the device that signs.
+// The nonce stays bound to the key and message either way, so a weak or failed RNG cannot leak the
+// key: with aux = 32 zero bytes BIP-340 signing is simply the deterministic form the spec allows.
+// That is why a failed read falls back to zero aux rather than failing the signature.
+//
+// SCHNORR_AUX_RAND_UNFIXED keeps the earlier behaviour (always zero aux) for host KAT comparison
+// arms only; it is never defined by a shipped build.
+#ifdef O_CLOEXEC
+#define BRKEY_O_CLOEXEC O_CLOEXEC
+#else // strict ISO builds (-std=c99 without POSIX feature macros) leave O_CLOEXEC undeclared
+#define BRKEY_O_CLOEXEC 0
+#endif
+
+static int _BRKeyAuxRand(uint8_t aux32[32])
+{
+#ifdef SCHNORR_AUX_RAND_UNFIXED
+    memset(aux32, 0, 32);
+    return 0;
+#else
+    size_t got = 0;
+    int fd;
+
+    do { fd = open("/dev/urandom", O_RDONLY | BRKEY_O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+
+    while (fd >= 0 && got < 32) {
+        ssize_t n = read(fd, aux32 + got, 32 - got);
+
+        if (n > 0) got += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
+    }
+
+    if (fd >= 0) close(fd);
+    if (got == 32) return 1;
+    mem_clean(aux32, 32);
+    return 0;
+#endif
+}
+
+// BIP-340 Schnorr-signs the 32-byte message/digest md with key's UNTWEAKED secret key, using the
+// caller's 32 bytes of auxiliary randomness aux32 (NULL = 32 zero bytes, the deterministic form),
+// and writes a 64-byte signature to sig64. Returns 64 on success, 0 on failure. With a vector's
+// own aux_rand this reproduces the published BIP-340 test vectors byte-for-byte.
+size_t BRKeySchnorrSignAux(BRKey *key, uint8_t *sig64, UInt256 md, const uint8_t *aux32)
 {
     secp256k1_keypair kp;
     size_t r = 0;
@@ -536,7 +578,7 @@ size_t BRKeySchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md)
     pthread_once(&_ctx_once, _ctx_init);
 
     if (secp256k1_keypair_create(_ctx, &kp, key->secret.u8) &&
-        secp256k1_schnorrsig_sign32(_ctx, sig64, md.u8, &kp, NULL)) {
+        secp256k1_schnorrsig_sign32(_ctx, sig64, md.u8, &kp, aux32)) {
         r = 64;
     }
     var_clean(&kp);
@@ -544,10 +586,30 @@ size_t BRKeySchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md)
     return r;
 }
 
-// BIP-341 key-path (BIP-86) tap-tweaked Schnorr sign. `key` holds the UNTWEAKED
-// child secret d; this applies the BIP-86 taptweak INTERNALLY and signs md for
-// the output key Q, writing a 64-byte signature to sig64. Returns 64 on
-// success, 0 on failure.
+// BIP-340 Schnorr-signs the 32-byte message/digest md with key's UNTWEAKED
+// secret key, writing a 64-byte signature to sig64. Returns 64 on success,
+// 0 on failure.
+//
+// Each call draws fresh aux_rand from the OS CSPRNG (_BRKeyAuxRand), so two
+// signatures of the same (key, md) differ and both verify. If the draw fails
+// the signature is made with zero aux (deterministic BIP-340), never refused.
+// This is the raw BIP-340 primitive: no BIP-341 taptweak is applied here; a
+// caller that needs a taproot output-key signature must tweak key->secret
+// before calling this.
+size_t BRKeySchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md)
+{
+    uint8_t aux[32];
+    size_t r;
+
+    r = BRKeySchnorrSignAux(key, sig64, md, _BRKeyAuxRand(aux) ? aux : NULL);
+    mem_clean(aux, sizeof(aux));
+    return r;
+}
+
+// BIP-341 key-path (BIP-86) tap-tweaked Schnorr sign with caller-supplied aux_rand. `key` holds the
+// UNTWEAKED child secret d; this applies the BIP-86 taptweak INTERNALLY and signs md for the output
+// key Q, using aux32 as BIP-340 auxiliary randomness (NULL = 32 zero bytes), and writes a 64-byte
+// signature to sig64. Returns 64 on success, 0 on failure.
 //
 // Steps: P = x-only(pubkey(d)); t = TaggedHash("TapTweak", P) -- BIP-86 uses an
 // EMPTY script tree, so NO merkle root is appended (identical tweak to
@@ -557,13 +619,9 @@ size_t BRKeySchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md)
 // to); the parity handling required by BIP-341 is done inside secp256k1 rather
 // than by hand here. The produced signature verifies under X(Q).
 //
-// aux_rand is passed as NULL (secp256k1_schnorrsig_sign32 treats NULL the same
-// as a 32-byte all-zero buffer), making this a deterministic function of
-// (key, md) -- which is exactly how the BIP-341 wallet-test-vectors key-path
-// witness signatures were produced (aux = 32 zero bytes), so this reproduces
-// them byte-for-byte. Production nonce randomization is left to a later phase,
-// as with BRKeySchnorrSign.
-size_t BRKeyTaprootSchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md)
+// With aux32 = NULL this reproduces the BIP-341 wallet-test-vectors key-path witness signatures
+// byte-for-byte (they were produced with aux = 32 zero bytes).
+size_t BRKeyTaprootSchnorrSignAux(BRKey *key, uint8_t *sig64, UInt256 md, const uint8_t *aux32)
 {
     secp256k1_keypair kp;
     secp256k1_xonly_pubkey xo;
@@ -583,7 +641,7 @@ size_t BRKeyTaprootSchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md)
         BRKeyTaggedHash("TapTweak", p32, sizeof(p32), &t); // BIP-86: no merkle root
 
         if (secp256k1_keypair_xonly_tweak_add(_ctx, &kp, t.u8) && // parity handled internally
-            secp256k1_schnorrsig_sign32(_ctx, sig64, md.u8, &kp, NULL)) {
+            secp256k1_schnorrsig_sign32(_ctx, sig64, md.u8, &kp, aux32)) {
             r = 64;
         }
     }
@@ -591,6 +649,19 @@ size_t BRKeyTaprootSchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md)
     var_clean(&kp);
     var_clean(&t);
 
+    return r;
+}
+
+// BIP-341 key-path (BIP-86) tap-tweaked Schnorr sign: the signer every P2TR spend goes through
+// (BRTransactionSign). Draws fresh aux_rand from the OS CSPRNG on each call, as BRKeySchnorrSign
+// does, and falls back to zero aux (deterministic) only if that draw fails.
+size_t BRKeyTaprootSchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md)
+{
+    uint8_t aux[32];
+    size_t r;
+
+    r = BRKeyTaprootSchnorrSignAux(key, sig64, md, _BRKeyAuxRand(aux) ? aux : NULL);
+    mem_clean(aux, sizeof(aux));
     return r;
 }
 

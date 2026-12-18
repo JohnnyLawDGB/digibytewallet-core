@@ -132,10 +132,18 @@ void BRKeyTaggedHash(const char *tag, const uint8_t *msg, size_t msgLen, UInt256
 
 // BIP-340 Schnorr-signs the 32-byte message/digest md with key's UNTWEAKED
 // secret key, writing a 64-byte signature to sig64. Returns 64 on success,
-// 0 on failure. This is the raw BIP-340 primitive: it does not apply any
-// BIP-341 taptweak to the key -- callers that need a taproot output-key
-// signature must tweak key->secret before calling this.
+// 0 on failure. Each call mixes in fresh 32-byte aux_rand from the OS CSPRNG
+// (side-channel hardening per BIP-340), so repeated signatures differ; if the
+// draw fails it signs with zero aux (deterministic BIP-340). This is the raw
+// BIP-340 primitive: it does not apply any BIP-341 taptweak to the key --
+// callers that need a taproot output-key signature must tweak key->secret
+// before calling this.
 size_t BRKeySchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md);
+
+// As BRKeySchnorrSign, with the caller's 32 bytes of aux_rand (NULL = 32 zero
+// bytes, the deterministic form). For known-answer tests against the BIP-340
+// vectors; wallet code signs through BRKeySchnorrSign.
+size_t BRKeySchnorrSignAux(BRKey *key, uint8_t *sig64, UInt256 md, const uint8_t *aux32);
 
 // BIP-341 key-path (BIP-86) tap-tweaked Schnorr sign. `key` holds the
 // UNTWEAKED child secret d; this applies the BIP-86 taptweak
@@ -144,9 +152,15 @@ size_t BRKeySchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md);
 // the BIP-341 key-negation/parity) and signs md for the output key
 // Q = P + t*G, writing a 64-byte signature to sig64. Returns 64 on success,
 // 0 on failure. The signature verifies under the x-only output key X(Q) -- the
-// key a BIP-86 P2TR UTXO locks to. aux_rand is NULL (deterministic), matching
-// how the BIP-341 wallet test vectors' key-path witness signatures were made.
+// key a BIP-86 P2TR UTXO locks to. Each call mixes in fresh 32-byte aux_rand
+// from the OS CSPRNG, as BRKeySchnorrSign does.
 size_t BRKeyTaprootSchnorrSign(BRKey *key, uint8_t *sig64, UInt256 md);
+
+// As BRKeyTaprootSchnorrSign, with the caller's 32 bytes of aux_rand (NULL =
+// 32 zero bytes, which reproduces the BIP-341 wallet test vectors' key-path
+// witness signatures). For known-answer tests; wallet code signs through
+// BRKeyTaprootSchnorrSign.
+size_t BRKeyTaprootSchnorrSignAux(BRKey *key, uint8_t *sig64, UInt256 md, const uint8_t *aux32);
 
 // BIP-86 key-path-only Taproot output key: P = x-only(pubkey(key));
 // t = TaggedHash("TapTweak", P) (NO merkle root appended -- BIP-86 always

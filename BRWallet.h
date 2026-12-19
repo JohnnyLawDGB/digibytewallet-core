@@ -493,8 +493,8 @@ typedef enum {
                                       // as the insert. Refused by the gate, tx is neither inserted nor (when the
                                       // wallet keeps a non-wallet record of its hash) moved into the wallet's
                                       // transactions, and *outcome is BR_WALLET_REGISTER_GATE_CLOSED. A tx the
-                                      // wallet already holds as its own passes: a republish. On a wallet whose
-                                      // gate is not enforced yet this is exactly TRUSTED.
+                                      // wallet already holds as its own passes: a republish. The gate is
+                                      // enforced from the wallet's creation (TX-CORE-4).
 } BRWalletRegisterCheck;
 
 // Registers tx with the given check. Returns what the three forms below return, and writes to *outcome
@@ -574,21 +574,21 @@ void BRWalletSetBlockHeight(BRWallet *wallet, uint32_t blockHeight);
 // ---- the send gate (BRSendGate.h) ----------------------------------------------------------------------------
 
 // The gate for the wallet: open, waiting (with the txid and the count of the send it waits for), or history not
-// complete. Read under the wallet lock. The answer is the rule's whether or not the gate is enforced yet.
+// complete. Read under the wallet lock.
 BRSendGateAnswer BRWalletSendGate(BRWallet *wallet);
 
 // The gate for one transaction: does it spend a wallet coin, does the wallet already hold it, may it start. tx may
 // be unsigned (a send about to be signed) or signed. Read under the wallet lock, in one hold with the wallet's gate.
 BRSendGateTxAnswer BRWalletSendGateForTx(BRWallet *wallet, const BRTransaction *tx);
 
-// G1, for a signer: 1 when tx may be signed, or its signature may leave the signer. Always 1 while the gate is
-// not enforced; otherwise BRWalletSendGateForTx(wallet, tx).verdict == BR_SEND_GATE_TX_MAY_START. While the
+// G1, for a signer: 1 when tx may be signed, or its signature may leave the signer:
+// BRWalletSendGateForTx(wallet, tx).verdict == BR_SEND_GATE_TX_MAY_START. While the
 // history is not complete this refuses every transaction the wallet does not hold, whatever it spends: the wallet
 // cannot yet tell whose coins a sweep or a recovery move spends.
 int BRWalletSendGateSignerAllows(BRWallet *wallet, const BRTransaction *tx);
 
-// G3, for the publish: 1 when tx may be handed to the network. Always 1 while the gate is not enforced.
-// Otherwise 0 for a transaction that spends a wallet coin and that the wallet does not hold as valid, and 0 for
+// G3, for the publish: 1 when tx may be handed to the network.
+// 0 for a transaction that spends a wallet coin and that the wallet does not hold as valid, and 0 for
 // any transaction the wallet does not hold while the history is not complete.
 // *isWalletsObject (may be NULL) is set, in the same hold of the wallet lock, to 1 when tx is the very object the
 // wallet holds for its hash and 0 otherwise. A caller that refuses tx decides from it whether tx is its own to
@@ -600,13 +600,13 @@ int BRWalletSendGatePublishAllows(BRWallet *wallet, const BRTransaction *tx, int
 // cleared (a restore, a rebuild from chain, the crash-loop breaker). Off in a new wallet object.
 // FOR THE PLATFORM ONLY. Nothing in the core calls either of these two: the peer manager reports "sync
 // succeeded" when the headers arrive, and the scan can be far behind (send_gate_kat holds this by reading the
-// sources). The first call of either on a wallet also turns enforcement of the gate on for that wallet object,
-// for good (BRSendGate.h).
+// sources). The gate is enforced from the wallet's creation (TX-CORE-4, BRSendGate.h): until the platform sets
+// this, nothing the wallet does not already hold may start.
 void BRWalletSetHistoryComplete(BRWallet *wallet);
 void BRWalletClearHistoryComplete(BRWallet *wallet);
 int BRWalletHistoryComplete(BRWallet *wallet);
 
-// 1 once the platform has stated the history on this wallet object (the gate is enforced from then on).
+// 1 when the gate is enforced on this wallet object: from creation in a production build (BRSendGate.h).
 int BRWalletSendGateEnforced(BRWallet *wallet);
 
 // The verified mark confirmations are counted against: the highest tip this wallet has verified on the chain it

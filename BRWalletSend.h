@@ -37,7 +37,8 @@
 //     own-send mode (BR_WALLET_REGISTER_OWN_SEND): checked exactly as trusted, behind the send gate (G2,
 //     BRSendGate.h). The verdict says what the wallet did; BR_OWN_SEND_GATE_CLOSED means the wallet holds
 //     nothing of this send and it must not be published (BRPeerManagerPublishTx would refuse it anyway, G3).
-//     On a wallet whose gate is not enforced yet the gate refuses nothing and the call does what it did before.
+//     The gate is enforced from the wallet's creation (TX-CORE-4): until the platform sets "history complete"
+//     every new send is answered BR_OWN_SEND_GATE_CLOSED.
 //
 //     Register BEFORE publishing, so the send is in BRWalletTransactions() the moment the
 //     publish returns, and pass a NON-NULL callback to BRPeerManagerPublishTx: a NULL-callback

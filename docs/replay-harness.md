@@ -122,7 +122,7 @@ Meta records:
 ## Fixtures
 
 Both are **synthetic recordings of real data**: every peer message in them is what a public
-DigiByte peer (`134.199.198.90`, one of the canon nodes) sent, but the requests were made by
+DigiByte peer (`134.199.198.90`, one of the canon nodes until that address was given up in 2026-12) sent, but the requests were made by
 `replay/tools/fetch_window.py`, not by a wallet. One change to the bytes as received: the version
 message's two network-address fields (addr_recv, which is the fetching machine's own public
 address as the peer saw it, and addr_from) are zeroed when the tool writes the recording, since
@@ -147,7 +147,7 @@ To record another window: run the tool once without `--block`, replay it (the re
 block its filters matched and the server did not hold), and run the tool again with those blocks:
 
 ```
-python3 -I replay/tools/fetch_window.py --peer 134.199.198.90 --saved-tip H0 --tip H1 --arm H0-100 \
+python3 -I replay/tools/fetch_window.py --peer <a canon node of BRPeerCanon.h> --saved-tip H0 --tip H1 --arm H0-100 \
     --session wallet=bip39-test-abandon-about --session birth=<unix time> [--block <hash> ...] --out x.rec
 ```
 

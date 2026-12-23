@@ -689,8 +689,8 @@ double BRPeerManagerLockHeldMs(const char **outFn, int *outLine);
 // possibility that a malicious node might lie by omitting transactions that match the bloom filter)
 void BRPeerManagerRescan(BRPeerManager *manager);
 
-// Drops the download peer, so another one is chosen, and dials a replacement: a download that is too slow moves to
-// another peer. Unlike BRPeerManagerRescan, the tip, the wallet's height and the scan stay where they are. Returns 1
+// Drops the download peer, so another one is chosen (a replacement is dialled once it has gone): a download that is
+// too slow moves to another peer. Unlike BRPeerManagerRescan, the tip, the wallet's height and the scan stay where they are. Returns 1
 // when a download peer was dropped, 0 when there was none or the manager is not connected.
 // Host KAT: digibytewallet-android native/src/test/host/download_peer_swap_kat/.
 int BRPeerManagerSwapDownloadPeer(BRPeerManager *manager);

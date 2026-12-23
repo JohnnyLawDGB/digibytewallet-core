@@ -9696,7 +9696,9 @@ int BRPeerManagerSwapDownloadPeer(BRPeerManager *manager)
 #else
     dropped = manager->isConnected ? _BRPeerManagerDropDownloadPeerLocked(manager) : 0;
     MGR_UNLOCK(manager);
-    if (dropped) BRPeerManagerConnect(manager);   // dial a replacement if the pool has room
+    // Usually dials nothing yet: the old peer stays in connectedPeers until its thread exits, and _peerDisconnected
+    // then redials (willReconnect).
+    if (dropped) BRPeerManagerConnect(manager);
     return dropped;
 #endif
 }

@@ -9694,7 +9694,17 @@ int BRPeerManagerSwapDownloadPeer(BRPeerManager *manager)
     BRPeerManagerRescan(manager);
     return dropped;
 #else
-    dropped = manager->isConnected ? _BRPeerManagerDropDownloadPeerLocked(manager) : 0;
+    // A pinned peer (the paired own node, exclusive or not) is never swapped: the drop takes its address out of
+    // manager->peers, and the pinned redial dials only an address still there, so it would not come back.
+#ifdef DOWNLOAD_PEER_SWAP_PIN_UNFIXED
+    // RED ARM SEAM (download_peer_swap_kat): the first swap, which dropped a pinned download peer too.
+    int pinned = 0;
+#else
+    int pinned = manager->downloadPeer &&
+                 BRPeerIsPinned(manager->pinnedAddr, manager->pinnedPort, manager->downloadPeer->address,
+                                manager->downloadPeer->port);
+#endif
+    dropped = manager->isConnected && ! pinned ? _BRPeerManagerDropDownloadPeerLocked(manager) : 0;
     MGR_UNLOCK(manager);
     // Usually dials nothing yet: the old peer stays in connectedPeers until its thread exits, and _peerDisconnected
     // then redials (willReconnect).

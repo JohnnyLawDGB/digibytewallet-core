@@ -691,7 +691,8 @@ void BRPeerManagerRescan(BRPeerManager *manager);
 
 // Drops the download peer, so another one is chosen (a replacement is dialled once it has gone): a download that is
 // too slow moves to another peer. Unlike BRPeerManagerRescan, the tip, the wallet's height and the scan stay where they are. Returns 1
-// when a download peer was dropped, 0 when there was none or the manager is not connected.
+// when a download peer was dropped, 0 when there was none, the manager is not connected, or the download peer is the
+// pinned one (BRPeerManagerSetPinnedPeer, exclusive or not): a pinned peer is never swapped, and it stays a candidate.
 // Host KAT: digibytewallet-android native/src/test/host/download_peer_swap_kat/.
 int BRPeerManagerSwapDownloadPeer(BRPeerManager *manager);
 

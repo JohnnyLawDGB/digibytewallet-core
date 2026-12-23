@@ -9669,8 +9669,6 @@ int BRPeerManagerDisconnect(BRPeerManager *manager)
     return drained;
 }
 
-// rescans blocks and transactions after earliestKeyTime (a new random download peer is also selected due to the
-// possibility that a malicious node might lie by omitting transactions that match the bloom filter)
 // The download peer leaves: its address is taken out of the candidates and it is disconnected, so another peer is
 // chosen. Nothing else changes: not the tip, not the wallet's height, not the scan. 1 when there was one. Lock held.
 static int _BRPeerManagerDropDownloadPeerLocked(BRPeerManager *manager)
@@ -9703,6 +9701,8 @@ int BRPeerManagerSwapDownloadPeer(BRPeerManager *manager)
 #endif
 }
 
+// rescans blocks and transactions after earliestKeyTime (a new random download peer is also selected due to the
+// possibility that a malicious node might lie by omitting transactions that match the bloom filter)
 void BRPeerManagerRescan(BRPeerManager *manager)
 {
     assert(manager != NULL);

@@ -9705,12 +9705,53 @@ void BRPeerManagerRescan(BRPeerManager *manager)
         BRWalletLowerVerifiedMark(manager->wallet, manager->lastBlock->height);
 #endif
         
-        if (manager->downloadPeer) { // disconnect the current download peer so a new random one will be selected
+        // Disconnect the current download peer so a new random one will be selected, unless it is the pinned peer,
+        // which stays connected, a candidate and the download peer, and fetches the chain again from the moved-back
+        // tip. The core cannot tell who set a pin: the slot holds the user's own node, or a filter peer that a
+        // platform watchdog chose from the seeder's pool to hold through a stall. Keeping it is right for the own
+        // node only, so the platform must release any other pin before it calls this (the Android bridge does,
+        // bridge/rescan_pin_policy.h, before both of its rescans); a pin left set here is then the own node. Why
+        // keep the own node:
+        //  - the pinned redial dials only an address still in manager->peers, so dropping it lost the own node until
+        //    the app injected it again at the next sync start; with an exclusive pin the wallet then had no peer at all
+        //    (isConnected 0, no peers, nothing connected);
+        //  - a new random download peer from the public pool is what pinning the own node is meant to avoid, and with
+        //    an exclusive pin there is no other peer to choose;
+        //  - the reason given above, a node lying by omitting transactions, is about a stranger; the own node is one
+        //    the user paired, their choice of whom to trust.
+        // This covers the rescan only. Other paths still drop the pinned node's address: a peer that ends in a timeout
+        // or network error is array_rm'd from manager->peers in _peerDisconnected, and a sync that fails clears them
+        // all, so the pinned redial can lose it there too.
+        // A rescan still moves the tip back and lowers the verified mark (above) either way.
+        // RESCAN_PIN_UNFIXED: red arm only (rescan_pinned_peer_kat), the old drop of a pinned download peer.
+#ifndef RESCAN_PIN_UNFIXED
+        int keepPinned = manager->downloadPeer &&
+                         BRPeerIsPinned(manager->pinnedAddr, manager->pinnedPort,
+                                        manager->downloadPeer->address, manager->downloadPeer->port);
+#else
+        int keepPinned = 0;
+#endif
+        if (manager->downloadPeer && ! keepPinned) {
             for (size_t i = array_count(manager->peers); i > 0; i--) {
                 if (BRPeerEq(&manager->peers[i - 1], manager->downloadPeer)) array_rm(manager->peers, i - 1);
             }
             
             BRPeerDisconnectTagged(manager->downloadPeer, BR_DISC_TAG_DOWNLOAD_SWAP);
+        }
+        else if (keepPinned) {
+            // No new download peer will come to request the headers from the moved-back tip, so ask the kept one,
+            // as a newly adopted download peer is asked (_BRPeerManagerAdoptDownloadPeer).
+            BRPeer *peer = manager->downloadPeer;
+
+            BRPeerSetCurrentBlockHeight(peer, manager->lastBlock->height);
+            if (manager->lastBlock->height < BRPeerLastBlock(peer) && _cfConvoyCanStartHeaderRequest(manager)) {
+                UInt256 locators[BR_VLA_LEN(_BRPeerManagerBlockLocators(manager, NULL, 0))];
+                size_t count = _BRPeerManagerBlockLocators(manager, locators, sizeof(locators)/sizeof(*locators));
+
+                peer_log(peer, "rescan: the pinned download peer stays; fetching the chain again from it");
+                BRPeerScheduleDisconnectTagged(peer, PROTOCOL_TIMEOUT, BR_DISC_TAG_SYNC); // schedule sync timeout
+                BRPeerSendGetheaders(peer, locators, count, UINT256_ZERO);
+            }
         }
 
         manager->syncStartHeight = 0; // a syncStartHeight of 0 indicates that syncing hasn't started yet

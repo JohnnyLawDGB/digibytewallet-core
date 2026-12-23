@@ -9671,6 +9671,38 @@ int BRPeerManagerDisconnect(BRPeerManager *manager)
 
 // rescans blocks and transactions after earliestKeyTime (a new random download peer is also selected due to the
 // possibility that a malicious node might lie by omitting transactions that match the bloom filter)
+// The download peer leaves: its address is taken out of the candidates and it is disconnected, so another peer is
+// chosen. Nothing else changes: not the tip, not the wallet's height, not the scan. 1 when there was one. Lock held.
+static int _BRPeerManagerDropDownloadPeerLocked(BRPeerManager *manager)
+{
+    if (! manager->downloadPeer) return 0;
+    for (size_t i = array_count(manager->peers); i > 0; i--) {
+        if (BRPeerEq(&manager->peers[i - 1], manager->downloadPeer)) array_rm(manager->peers, i - 1);
+    }
+    BRPeerDisconnectTagged(manager->downloadPeer, BR_DISC_TAG_DOWNLOAD_SWAP);
+    return 1;
+}
+
+int BRPeerManagerSwapDownloadPeer(BRPeerManager *manager)
+{
+    int dropped;
+
+    assert(manager != NULL);
+    MGR_LOCK(manager);
+#ifdef DOWNLOAD_PEER_SWAP_UNFIXED
+    // RED ARM SEAM (download_peer_swap_kat): the only swap there was before, a rescan, which also moves the tip back.
+    dropped = manager->downloadPeer != NULL;
+    MGR_UNLOCK(manager);
+    BRPeerManagerRescan(manager);
+    return dropped;
+#else
+    dropped = manager->isConnected ? _BRPeerManagerDropDownloadPeerLocked(manager) : 0;
+    MGR_UNLOCK(manager);
+    if (dropped) BRPeerManagerConnect(manager);   // dial a replacement if the pool has room
+    return dropped;
+#endif
+}
+
 void BRPeerManagerRescan(BRPeerManager *manager)
 {
     assert(manager != NULL);
@@ -9705,13 +9737,7 @@ void BRPeerManagerRescan(BRPeerManager *manager)
         BRWalletLowerVerifiedMark(manager->wallet, manager->lastBlock->height);
 #endif
         
-        if (manager->downloadPeer) { // disconnect the current download peer so a new random one will be selected
-            for (size_t i = array_count(manager->peers); i > 0; i--) {
-                if (BRPeerEq(&manager->peers[i - 1], manager->downloadPeer)) array_rm(manager->peers, i - 1);
-            }
-            
-            BRPeerDisconnectTagged(manager->downloadPeer, BR_DISC_TAG_DOWNLOAD_SWAP);
-        }
+        _BRPeerManagerDropDownloadPeerLocked(manager); // so a new random one will be selected
 
         manager->syncStartHeight = 0; // a syncStartHeight of 0 indicates that syncing hasn't started yet
         MGR_UNLOCK(manager);

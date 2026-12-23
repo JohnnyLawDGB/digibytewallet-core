@@ -24,8 +24,10 @@
 //       peer. BRPeerCanonParseIPv4 below is deliberately a pure parser with no
 //       resolver behind it, so a hostname cannot slip in and "work" on a
 //       developer's network.
-//    2. The mainnet set is MULTI-OPERATOR. 134.199.198.90 (digiscope.me, the
-//       author's node) is one-of-N and listed first, not THE peer. The set
+//    2. The mainnet set is MULTI-OPERATOR. No entry is THE peer, and the
+//       order means nothing. The author's own server was one of the set until
+//       2026-12; it was replaced and its address went back to the hosting
+//       provider, so it was removed and nothing was put in its place. The set
 //       spans distinct /16s, but that is only a rough diversity signal -- not a
 //       guarantee of operator/ASN independence. Several fall in shared-hosting
 //       ranges and some may be co-located or author-run, so the cfheaders
@@ -33,7 +35,7 @@
 //       actual operator diversity. A curated multi-operator bootstrap, strictly
 //       better than the single peer it replaced; not a trustless one.
 //
-//  SNAPSHOT 2026-07-15 -- re-pull from the seeder when operators rotate.
+//  SNAPSHOT 2026-07-15, less one address removed 2026-12-20 -- re-pull from the seeder when operators rotate.
 //
 //  The mainnet set is the DigiDollar oracle set: persistent filter-serving
 //  nodes the capability-aware seeder advertises, running Core 9.26 with
@@ -92,14 +94,14 @@ extern "C" {
 // Set sizes are stated ONCE, here, and the tables below are declared with
 // exactly these bounds: one entry too many is a compile error, one too few
 // leaves a NULL the KAT's every-entry-parses check trips on.
-#define BR_PEER_CANON_MAINNET_COUNT 15
+#define BR_PEER_CANON_MAINNET_COUNT 14
 #define BR_PEER_CANON_TESTNET_COUNT 3
 
 // Capacity bound for a caller's stack array that must hold either set. A
 // plain literal, not max(mainnet, testnet) as an expression: Swift imports
 // only simple macros, and this one is what an iOS caller sizes its buffer
 // with. The KAT asserts both set sizes fit under it.
-#define BR_PEER_CANON_MAX_COUNT 15
+#define BR_PEER_CANON_MAX_COUNT 14
 
 // The table for a network, as dotted-quad literals. `count` receives the
 // entry count. The arrays live inside the function so a translation unit that
@@ -114,9 +116,8 @@ static inline const char *const *BRPeerCanonIPs(int testnet, size_t *count)
         // path. Never defined in a production build.
         "digiscope.me",
 #else
-        "134.199.198.90",   // digiscope.me -- author node, one-of-N, listed first
-#endif
         "129.212.182.152",
+#endif
         "134.56.44.241",
         "174.131.163.123",
         "64.182.71.26",

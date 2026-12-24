@@ -72,9 +72,10 @@
 //      with what the answer names; it keeps no list of its own and does not decide which key signs.
 //      Android calls it (since Coinomi step 2, task A3): its one Kotlin caller of the Digi-ID natives,
 //      core/.../digiid/DigiIdSigner.kt, passes the request's host and callback and the wallet's two
-//      properties to the choice natives digiIdSign, digiIdAddress, digiIdIdentityKind and
-//      isDigiScopeHost (jni_wallet_sign.c), which choose here and sign in one call; Android keeps no
-//      list of its own (IdentityKeyPolicy.kt is gone). iOS does not call it yet: until it does, it
+//      properties to the choice natives digiIdSign, digiIdAddress and digiIdIdentityKind
+//      (jni_wallet_sign.c), which choose here (BRDigiIdChooseIdentity) and sign in one call, and asks
+//      THE DIGISCOPE LIST through isDigiScopeHost (BRDigiIdIsDigiScopeHost); Android keeps no list of
+//      its own (IdentityKeyPolicy.kt is gone). iOS does not call it yet: until it does, it
 //      decides for itself from DigiIdIdentityPolicy.sharedIdentityHosts, a list that must equal this one
 //      and that nothing here can read.
 //    - THE ANSWER'S URI for a host off the list is the caller's own pointer: nothing is copied, so it is

@@ -70,10 +70,14 @@
 //      or unset property chooses nothing. THE DIGISCOPE LIST and THE CHOICE have this ONE COPY, and
 //      this is the contract: an app stores the two properties with the wallet, passes them in, and signs
 //      with what the answer names; it keeps no list of its own and does not decide which key signs.
-//      Neither app calls it yet. Until each does, it decides for itself from a list of its own that must
-//      equal this one: Android's IdentityKeyPolicy.kt (DIGISCOPE_HOSTS), which digiid_core_kat's SOURCE
-//      GATE holds to this list, and iOS's DigiIdIdentityPolicy.sharedIdentityHosts, which nothing here
-//      can read.
+//      Android calls it (since Coinomi step 2, task A3): its one Kotlin caller of the Digi-ID natives,
+//      core/.../digiid/DigiIdSigner.kt, passes the request's host and callback and the wallet's two
+//      properties to the choice natives digiIdSign, digiIdAddress and digiIdIdentityKind
+//      (jni_wallet_sign.c), which choose here (BRDigiIdChooseIdentity) and sign in one call, and asks
+//      THE DIGISCOPE LIST through isDigiScopeHost (BRDigiIdIsDigiScopeHost); Android keeps no list of
+//      its own (IdentityKeyPolicy.kt is gone). iOS does not call it yet: until it does, it
+//      decides for itself from DigiIdIdentityPolicy.sharedIdentityHosts, a list that must equal this one
+//      and that nothing here can read.
 //    - THE ANSWER'S URI for a host off the list is the caller's own pointer: nothing is copied, so it is
 //      valid only while the caller's callback bytes are. C keeps them as long as it likes. Swift does
 //      not: an array or String passed where a pointer goes is a pointer for that one call only, so a

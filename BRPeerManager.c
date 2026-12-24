@@ -38,6 +38,8 @@
 #include "BRPeerServices.h"
 #include "BRPeerPenalty.h"
 #include "BRPeerPin.h"
+#include "BRPeerCanon.h"
+#include "BRPeerListCap.h"
 #include "BRPeerCFStatus.h"
 #include "BRCFScanLedger.h"
 #include <stdlib.h>
@@ -1198,14 +1200,33 @@ static void _setApplyFreeCheckpointOnly(void *info, void *block)
     }
 }
 
+// The one add to manager->peers. Returns 1 when the peer went in, 0 when it was already there or
+// the list is full and keeps it out. The list never holds more than BR_PEER_LIST_MAX_PEERS: at the
+// limit a new peer replaces the oldest peer that is neither pinned nor in the canon, when that one
+// is older than it (BRPeerListCap.h has the rule). Caller holds manager->lock.
 static size_t _BRPeerManagerAddPeer(BRPeerManager *manager, BRPeer *peer) {
 	size_t add = 1;
 	for (size_t i = array_count(manager->peers); i > 0; i--) {
 		BRPeer* otherPeer = (BRPeer*) &(manager->peers[i - 1]);
 		if (BRPeerEq(otherPeer, peer)) { i = 1; add = 0;}
 	}
-	if (add == 1) array_add(manager->peers, *peer);
-	return add;
+	if (add == 0) return 0;
+#ifdef PEER_LIST_CAP_UNFIXED
+	array_add(manager->peers, *peer);       // RED ARM SEAM (peer_list_cap_kat): the add with no limit
+#else
+	if (array_count(manager->peers) < BR_PEER_LIST_MAX_PEERS) {
+		array_add(manager->peers, *peer);
+	} else {
+		UInt128 canon[BR_PEER_CANON_MAX_COUNT];
+		size_t canonCount = BRPeerCanonAddrs(BRNetworkIsTestnet(), canon, BR_PEER_CANON_MAX_COUNT);
+		size_t slot = BRPeerListCapSlot(manager->peers, array_count(manager->peers), peer,
+		                                manager->pinnedAddr, manager->pinnedPort, canon, canonCount);
+
+		if (slot == BR_PEER_LIST_REFUSE) return 0;
+		manager->peers[slot] = *peer;
+	}
+#endif
+	return 1;
 }
 
 // Public wrapper around _BRPeerManagerAddPeer for runtime peer injection from
@@ -2676,8 +2697,8 @@ static void _peerRelayedPeers(void *info, const BRPeer peers[], size_t peersCoun
     }
     qsort(manager->peers, array_count(manager->peers), sizeof(*manager->peers), _peerTimestampCompare);
 
-    // limit total to 2500 peers
-    if (array_count(manager->peers) > 2500) array_set_count(manager->peers, 2500);
+    // limit total to BR_PEER_LIST_MAX_PEERS (the add already holds it; a list given to BRPeerManagerNew is trimmed there)
+    if (array_count(manager->peers) > BR_PEER_LIST_MAX_PEERS) array_set_count(manager->peers, BR_PEER_LIST_MAX_PEERS);
     peersCount = array_count(manager->peers);
     
     // remove peers more than 3 hours old, or until there are only 1000 left
@@ -5400,6 +5421,10 @@ BRPeerManager *BRPeerManagerNewEx(const BRChainParams *params, BRWallet *wallet,
     }
 #endif
     qsort(manager->peers, array_count(manager->peers), sizeof(*manager->peers), _peerTimestampCompare);
+#ifndef PEER_LIST_CAP_UNFIXED
+    // A saved list longer than the limit keeps its newest peers, as the relayed-peers trim does.
+    if (array_count(manager->peers) > BR_PEER_LIST_MAX_PEERS) array_set_count(manager->peers, BR_PEER_LIST_MAX_PEERS);
+#endif
     array_new(manager->connectedPeers, PEER_MAX_CONNECTIONS);
     
     manager->blocks = BRSetNew(BRMerkleBlockHash, BRMerkleBlockEq, blocksCount);

@@ -738,6 +738,11 @@ struct BRPeerManagerStruct {
     UInt128  pinnedAddr;
     uint16_t pinnedPort;
     int      pinnedExclusive;
+    // The network's canon addresses (BRPeerCanonAddrs), parsed once in BRPeerManagerNewEx from
+    // params: the candidate list's protected peers are these on params->standardPort, plus the pin
+    // (BRPeerListCap.h).
+    UInt128  listCanon[BR_PEER_CANON_MAX_COUNT];
+    size_t   listCanonCount;
     // Per-peer "answered cfheaders/cfilter this session" set (positive CF-served
     // signal; mirrors cfDisagreedPeers). Ring buffer, calloc-zeroed.
     UInt128  cfServedAddr[16];
@@ -1200,10 +1205,22 @@ static void _setApplyFreeCheckpointOnly(void *info, void *block)
     }
 }
 
+// Moves the list's protected peers (the pin, the canon on the standard port) to its front, so the
+// trims that cut from the end never remove one (BRPeerListCap.h). Caller holds manager->lock.
+static void _BRPeerManagerProtectedFirst(BRPeerManager *manager) {
+#ifndef PEER_LIST_TRIM_UNPROTECTED_RED
+	BRPeerListProtectedFirst(manager->peers, array_count(manager->peers), manager->pinnedAddr, manager->pinnedPort,
+	                         manager->listCanon, manager->listCanonCount, manager->params->standardPort);
+#else
+	(void)manager;   // RED ARM SEAM (peer_list_cap_kat): the trims cut whatever sits at the end
+#endif
+}
+
 // The one add to manager->peers. Returns 1 when the peer went in, 0 when it was already there or
 // the list is full and keeps it out. The list never holds more than BR_PEER_LIST_MAX_PEERS: at the
-// limit a new peer replaces the oldest peer that is neither pinned nor in the canon, when that one
-// is older than it (BRPeerListCap.h has the rule). Caller holds manager->lock.
+// limit a new peer replaces the oldest peer that is neither pinned nor a canon address on the
+// standard port, when that one is older than it (BRPeerListCap.h has the rule). Caller holds
+// manager->lock.
 static size_t _BRPeerManagerAddPeer(BRPeerManager *manager, BRPeer *peer) {
 	size_t add = 1;
 	for (size_t i = array_count(manager->peers); i > 0; i--) {
@@ -1217,10 +1234,9 @@ static size_t _BRPeerManagerAddPeer(BRPeerManager *manager, BRPeer *peer) {
 	if (array_count(manager->peers) < BR_PEER_LIST_MAX_PEERS) {
 		array_add(manager->peers, *peer);
 	} else {
-		UInt128 canon[BR_PEER_CANON_MAX_COUNT];
-		size_t canonCount = BRPeerCanonAddrs(BRNetworkIsTestnet(), canon, BR_PEER_CANON_MAX_COUNT);
 		size_t slot = BRPeerListCapSlot(manager->peers, array_count(manager->peers), peer,
-		                                manager->pinnedAddr, manager->pinnedPort, canon, canonCount);
+		                                manager->pinnedAddr, manager->pinnedPort,
+		                                manager->listCanon, manager->listCanonCount, manager->params->standardPort);
 
 		if (slot == BR_PEER_LIST_REFUSE) return 0;
 		manager->peers[slot] = *peer;
@@ -2696,12 +2712,14 @@ static void _peerRelayedPeers(void *info, const BRPeer peers[], size_t peersCoun
         }
     }
     qsort(manager->peers, array_count(manager->peers), sizeof(*manager->peers), _peerTimestampCompare);
+    _BRPeerManagerProtectedFirst(manager);   // neither trim below removes the pin or a canon peer
 
     // limit total to BR_PEER_LIST_MAX_PEERS (the add already holds it; a list given to BRPeerManagerNew is trimmed there)
     if (array_count(manager->peers) > BR_PEER_LIST_MAX_PEERS) array_set_count(manager->peers, BR_PEER_LIST_MAX_PEERS);
     peersCount = array_count(manager->peers);
     
-    // remove peers more than 3 hours old, or until there are only 1000 left
+    // remove peers more than 3 hours old, or until there are only 1000 left (the protected peers sit at the
+    // front, and there are far fewer than 1000 of them)
     while (peersCount > 1000 && manager->peers[peersCount - 1].timestamp + 3*60*60 < now) peersCount--;
     array_set_count(manager->peers, peersCount);
     
@@ -5405,6 +5423,10 @@ BRPeerManager *BRPeerManagerNewEx(const BRChainParams *params, BRWallet *wallet,
     manager->params = params;
     manager->wallet = wallet;
     manager->earliestKeyTime = earliestKeyTime;
+    // The network is this manager's params, not the process-wide switch: a manager is built for one chain.
+    // Compared by magic number, as BRTestNetParams is a static const with a copy in every translation unit.
+    manager->listCanonCount = BRPeerCanonAddrs(params->magicNumber == BRTestNetParams.magicNumber ? 1 : 0,
+                                               manager->listCanon, BR_PEER_CANON_MAX_COUNT);
     manager->maxConnectCount = PEER_MAX_CONNECTIONS;
     array_new(manager->peers, peersCount);
     if (peers)
@@ -5422,8 +5444,12 @@ BRPeerManager *BRPeerManagerNewEx(const BRChainParams *params, BRWallet *wallet,
 #endif
     qsort(manager->peers, array_count(manager->peers), sizeof(*manager->peers), _peerTimestampCompare);
 #ifndef PEER_LIST_CAP_UNFIXED
-    // A saved list longer than the limit keeps its newest peers, as the relayed-peers trim does.
-    if (array_count(manager->peers) > BR_PEER_LIST_MAX_PEERS) array_set_count(manager->peers, BR_PEER_LIST_MAX_PEERS);
+    // A saved list longer than the limit keeps its newest peers, as the relayed-peers trim does, and its canon
+    // peers (no pin is set yet).
+    if (array_count(manager->peers) > BR_PEER_LIST_MAX_PEERS) {
+        _BRPeerManagerProtectedFirst(manager);
+        array_set_count(manager->peers, BR_PEER_LIST_MAX_PEERS);
+    }
 #endif
     array_new(manager->connectedPeers, PEER_MAX_CONNECTIONS);
     

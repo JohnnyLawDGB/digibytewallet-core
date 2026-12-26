@@ -36,7 +36,7 @@
 //       better than the single peer it replaced; not a trustless one.
 //
 //  SNAPSHOT 2026-07-15, less one address removed 2026-12-20, plus two added 2026-12-24
-//  (162.141.142.246 and 216.36.5.43) -- re-pull from the seeder when operators rotate.
+//  (162.141.142.246 and 216.36.5.43), less six that did not answer from 2026-12-24 to 2026-12-26 -- re-pull from the seeder when operators rotate.
 //
 //  The mainnet set is the DigiDollar oracle set: persistent filter-serving
 //  nodes the capability-aware seeder advertises, running Core 9.26 with
@@ -95,14 +95,14 @@ extern "C" {
 // Set sizes are stated ONCE, here, and the tables below are declared with
 // exactly these bounds: one entry too many is a compile error, one too few
 // leaves a NULL the KAT's every-entry-parses check trips on.
-#define BR_PEER_CANON_MAINNET_COUNT 16
+#define BR_PEER_CANON_MAINNET_COUNT 10
 #define BR_PEER_CANON_TESTNET_COUNT 3
 
 // Capacity bound for a caller's stack array that must hold either set. A
 // plain literal, not max(mainnet, testnet) as an expression: Swift imports
 // only simple macros, and this one is what an iOS caller sizes its buffer
 // with. The KAT asserts both set sizes fit under it.
-#define BR_PEER_CANON_MAX_COUNT 16
+#define BR_PEER_CANON_MAX_COUNT 10
 
 // The table for a network, as dotted-quad literals. `count` receives the
 // entry count. The arrays live inside the function so a translation unit that
@@ -119,19 +119,13 @@ static inline const char *const *BRPeerCanonIPs(int testnet, size_t *count)
 #else
         "129.212.182.152",
 #endif
-        "134.56.44.241",
-        "174.131.163.123",
-        "64.182.71.26",
         "66.64.43.14",
         "172.104.191.6",
         "103.230.156.247",
         "216.250.127.199",
         "112.213.39.221",
-        "101.103.12.129",
         "95.111.238.51",
         "84.30.137.73",
-        "109.123.231.205",
-        "147.93.171.46",
         "162.141.142.246",
         "216.36.5.43",
     };

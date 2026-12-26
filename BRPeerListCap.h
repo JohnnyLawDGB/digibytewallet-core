@@ -22,7 +22,7 @@
 //  address on any other port is an ordinary peer: matched by address alone, a peer relaying the
 //  canon addresses on a thousand ports would fill the list with entries nothing can replace, and
 //  then refuse the own node and every fresh seeder peer. With the port, the protected set is at
-//  most the canon plus the pin (17 on mainnet). A new protected peer is never refused for its
+//  most the canon plus the pin (11 on mainnet). A new protected peer is never refused for its
 //  age: it replaces the oldest unprotected peer whatever that one's age. A list that holds
 //  nothing but protected peers refuses (it cannot happen at this limit).
 //

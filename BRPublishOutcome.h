@@ -93,7 +93,19 @@ typedef enum {
 
     // It reached the wire and no peer echoed it back. Suspicious, not conclusive.
     BRPublishKindUnconfirmedDelivery = 3,
+
+    // The wallet's send gate kept it off the network (BRSendGate.h, G3): another send of this wallet has fewer
+    // than 3 confirmations, or the wallet's history is not complete, and the wallet does not hold this one.
+    // Nothing was sent. Never retried by itself: a retry once the gate opens would put on the network a send the
+    // user approved earlier, without the user there (TX-QUEUE: every send is approved at its turn). Not
+    // terminal: the wallet holds nothing of it, so there is nothing to give back.
+    BRPublishKindGateRefused = 4,
 } BRPublishKind;
+
+// What BRPeerManagerPublishTx and BRPeerManagerStemPublishTx answer for a transaction the send gate keeps off the
+// network (BRSendGate.h, G3). Not one of the other codes a publish answers (0, EINVAL, ENOTCONN, ETIMEDOUT,
+// ECANCELED, EALREADY). Compare against this name, never a number: errno values differ between platforms.
+#define BR_SEND_GATE_EPUBLISH EPERM
 
 typedef struct {
     BRPublishKind kind;
@@ -120,6 +132,10 @@ typedef struct {
 //   ECANCELED  the wallet itself removed the transaction while the publish was
 //              pending (takes the default action; the record is gone, so a retry
 //              finds nothing to send and is harmless)
+//   BR_SEND_GATE_EPUBLISH
+//              the wallet's send gate kept it off the network (BRPublishKindGateRefused):
+//              not sent, not retried, not terminal (TX-CORE-4; before it this fell to the
+//              default and read "not delivered, retry")
 //   EALREADY   this publish duplicated one still pending; the earlier publish's
 //              callback carries the verdict. The bridge consumes it as "no
 //              verdict" and never records it, so it does not reach this table.
@@ -167,6 +183,14 @@ static inline BRPublishOutcome BRPublishOutcomeOf(int error)
             o.kind = BRPublishKindNotDelivered;
             o.shouldRetry = 1; o.isTerminal = 0; break;
 
+#ifndef PUBLISH_OUTCOME_GATE_ROW_UNFIXED
+        // RED-gate seam (publish_outcome_kat): without this row the gate's refusal falls to the default and
+        // reads "not delivered, retry", the shape before TX-CORE-4.
+        case BR_SEND_GATE_EPUBLISH:
+            o.kind = BRPublishKindGateRefused;
+            o.shouldRetry = 0; o.isTerminal = 0; break;
+#endif
+
         default:
             // Assume the transaction is fine and the delivery was not. Fails safe
             // -- see the asymmetry note at the top. NOTHING may reach isTerminal
@@ -199,10 +223,11 @@ static inline int BRPublishOutcomeUserVisiblySent(int error)
 // copy of this table (the Kotlin mirror) can assert its constants against the
 // platform rather than against a comment. Returns 0 for an index out of range.
 //
-// Index: 0 = EINVAL, 1 = ENOTCONN, 2 = ETIMEDOUT.
+// Index: 0 = EINVAL, 1 = ENOTCONN, 2 = ETIMEDOUT, 3 = BR_SEND_GATE_EPUBLISH.
 #define BR_PUBLISH_ERRNO_EINVAL_IDX    0
 #define BR_PUBLISH_ERRNO_ENOTCONN_IDX  1
 #define BR_PUBLISH_ERRNO_ETIMEDOUT_IDX 2
+#define BR_PUBLISH_ERRNO_GATE_IDX      3
 
 static inline int BRPublishErrnoValue(int index)
 {
@@ -210,6 +235,7 @@ static inline int BRPublishErrnoValue(int index)
         case BR_PUBLISH_ERRNO_EINVAL_IDX:    return EINVAL;
         case BR_PUBLISH_ERRNO_ENOTCONN_IDX:  return ENOTCONN;
         case BR_PUBLISH_ERRNO_ETIMEDOUT_IDX: return ETIMEDOUT;
+        case BR_PUBLISH_ERRNO_GATE_IDX:      return BR_SEND_GATE_EPUBLISH;
         default: return 0;
     }
 }

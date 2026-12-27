@@ -183,8 +183,9 @@ static inline int BRSeederPeerAddress(const char *ipv4, UInt128 *out)
     return 1;
 }
 
-// Adds one seeder peer to the manager's candidate pool. Returns 1 if newly added, 0 if it was
-// already known or ipv4 is not an IPv4 literal.
+// Adds one seeder peer to the manager's candidate pool, through BRPeerManagerAddPeer. Returns 1 if
+// newly added, 0 if it was already known, the full list keeps it out (BRPeerListCap.h: it is not
+// newer than the oldest unprotected peer), or ipv4 is not an IPv4 literal.
 static inline int BRSeederPeerAdd(BRPeerManager *manager, const char *ipv4, uint16_t port, uint64_t parsedServices)
 {
     UInt128 addr;

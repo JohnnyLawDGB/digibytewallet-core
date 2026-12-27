@@ -634,7 +634,10 @@ void BRPeerManagerSetMaxConnectCount(BRPeerManager *manager, size_t count);
 // add a peer to the live candidate pool the manager picks from on the next
 // BRPeerManagerConnect cycle. Idempotent — if the address+port pair is already
 // present, this is a no-op. Returns 1 if the peer was newly added, 0 if it was
-// already known. Use this to feed runtime-discovered peers (e.g. from a seeder
+// already known or the list is full and keeps it out: the list never holds more
+// than BR_PEER_LIST_MAX_PEERS, and at the limit a new peer replaces the oldest
+// one that is neither pinned nor a canon address on the standard port, when that
+// one is older than it (BRPeerListCap.h). Use this to feed runtime-discovered peers (e.g. from a seeder
 // API) into a manager that's already been built — passing them through the
 // init-time savedPeers blob only works once and is lost on next connect cycle.
 int BRPeerManagerAddPeer(BRPeerManager *manager, UInt128 address, uint16_t port,
@@ -759,7 +762,8 @@ const char *BRPeerManagerDownloadPeerName(BRPeerManager *manager);
 //              its history is not complete. Answered at once, on the caller's thread; the transaction is
 //              not listed and not announced, and it is released. Register a send with
 //              BRWalletRegisterOwnSend first and publish only on a verdict that is not GATE_CLOSED.
-//              Never answered for a wallet whose gate is not enforced yet.
+//              The gate is enforced from the wallet's creation (TX-CORE-4). BRPublishOutcomeOf maps it to
+//              BRPublishKindGateRefused: nothing was sent, and it is never retried by itself.
 // The callback may be invoked from a peer thread, from the caller's own thread (synchronous
 // failures and EALREADY), and from whichever thread frees the manager.
 //

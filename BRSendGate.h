@@ -34,12 +34,13 @@
 //    G3  at the publish:       BRPeerManagerPublishTx / BRPeerManagerStemPublishTx answer BR_SEND_GATE_EPUBLISH,
 //                              and the two peer handlers that can register a listed transaction
 //
-//  ENFORCED ONLY ONCE THE PLATFORM HAS STATED THE WALLET'S HISTORY. A wallet object is created with "history
-//  complete" off and the gate NOT enforced: G1, G2 and G3 let everything through, exactly as before this header
-//  existed, until the platform calls BRWalletSetHistoryComplete or BRWalletClearHistoryComplete on that wallet for
-//  the first time. From that call on the gate is enforced for the life of the wallet object; nothing turns
-//  enforcement off again. The answers (BRWalletSendGate, BRWalletSendGateForTx) are the same either way and say
-//  in `enforced` which it is. A platform that uses the gate states the history right after it creates the wallet.
+//  ENFORCED FROM CREATION (TX-CORE-4). A wallet object is created with "history complete" off and the gate
+//  enforced: until the platform says the wallet's scan has reached the tip (BRWalletSetHistoryComplete), nothing
+//  the wallet does not already hold may be signed through the signer gate, registered as an own send, or
+//  published. A platform that never states the history therefore cannot send: the refusing side (design section
+//  8.5, "an unwired platform finds the gate closed"). From core #105 until TX-CORE-4 the gate was inert until the
+//  platform first stated the history, so that the core could be pinned before the wiring; that shape survives
+//  only as the comparison arm SEND_GATE_RED_INERT_DEFAULT. `enforced` in the answer is 1 in a production build.
 //
 //  Host KAT: digibytewallet-android native/src/test/host/send_gate_kat/.
 //  Comparison arms for that KAT only, never defined in a production build: SEND_GATE_RED_TWO_CONFIRMATIONS (two
@@ -54,6 +55,7 @@
 
 #include "BRInt.h"
 #include "BRTransaction.h"   // TX_UNCONFIRMED
+#include "BRPublishOutcome.h" // BR_SEND_GATE_EPUBLISH and the row that maps it (BRPublishKindGateRefused)
 #include <errno.h>
 #include <stdint.h>
 
@@ -71,10 +73,9 @@ extern "C" {
 // "Not confirmed yet": a valid send with no height is in that state after this many blocks verified at the tip.
 #define BR_SEND_GATE_UNCONFIRMED_BLOCKS 20
 
-// What BRPeerManagerPublishTx and BRPeerManagerStemPublishTx answer for a transaction the gate keeps off the
-// network (G3). Not one of the codes a publish already answers (0, EINVAL, ENOTCONN, ETIMEDOUT, ECANCELED,
-// EALREADY). Compare against this name, never a number: errno values differ between platforms.
-#define BR_SEND_GATE_EPUBLISH EPERM
+// BR_SEND_GATE_EPUBLISH, what BRPeerManagerPublishTx and BRPeerManagerStemPublishTx answer for a transaction the
+// gate keeps off the network (G3), is defined in BRPublishOutcome.h beside the row that maps it to an action
+// (BRPublishKindGateRefused). One definition, included above.
 
 // Confirmations of a transaction at txHeight (TX_UNCONFIRMED: none) counted against the verified mark.
 static inline uint32_t BRSendGateConfirmations(uint32_t txHeight, uint32_t mark)
@@ -130,7 +131,7 @@ typedef struct {
     BRSendGateState state;
     UInt256 txHash;           // WAITING only; zero otherwise
     uint32_t confirmations;   // WAITING only; 0 otherwise
-    int enforced;             // 1 once the platform has stated the history (see the header comment)
+    int enforced;             // 1 in a production build: the gate is enforced from creation (see above)
 } BRSendGateAnswer;
 
 typedef enum {

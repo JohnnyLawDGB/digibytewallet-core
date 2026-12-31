@@ -2791,6 +2791,7 @@ const char *BRPeerDisconnectTagName(BRPeerDisconnectTag tag)
         case BR_DISC_TAG_CF_STALL:     return "cf-stall";
         case BR_DISC_TAG_HEADER_POW:   return "header-pow";
         case BR_DISC_TAG_FILTER_SLOT:  return "filter-slot";
+        case BR_DISC_TAG_PINNED_ONLY:  return "pinned-only";
         default:                       return "none";
     }
 }

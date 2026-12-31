@@ -298,6 +298,7 @@ typedef enum {
                                 // not allowed at its height
     BR_DISC_TAG_FILTER_SLOT,    // a peer serving no compact filters, dropped to free its slot for a filter peer
                                 // (G5-QUORUM lone-peer stall): says nothing against the peer
+    BR_DISC_TAG_PINNED_ONLY,    // not the pinned node, while only the pinned node is allowed
     BR_DISC_TAG_COUNT
 } BRPeerDisconnectTag;
 

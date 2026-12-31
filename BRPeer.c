@@ -2415,8 +2415,8 @@ static void *_peerThreadRoutine(void *arg)
                         BRSHA256_2(&hash, payload, msgLen);
                         
                         if (UInt32GetLE(&hash) != checksum) { // verify checksum
-                            peer_log(peer, "error reading %s, invalid checksum %x, expected %x, payload length:%"PRIu32,
-                                     type, UInt32GetLE(&hash), checksum, msgLen); // not the whole hash: a tx's is its txid
+                            // neither hash nor any part of it: a transaction's payload hash is its txid
+                            peer_log(peer, "error reading %s, invalid checksum, payload length:%"PRIu32, type, msgLen);
                             error = EPROTO;
                             _BRPeerNoteClose(ctx, BR_CLOSE_LOCAL_PROTOCOL); // LEDGER
                         }

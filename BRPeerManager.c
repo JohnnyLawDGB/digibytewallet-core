@@ -332,6 +332,20 @@ typedef struct {
     int      used;
 } BRCFSolicitedBlock;
 
+// CF-UNSOLICITED: one getcfheaders range in flight. `seq` orders them (0: free slot).
+typedef struct {
+    UInt128  address;
+    UInt256  stopHash;
+    uint32_t start, stop;
+    uint32_t seq;
+    uint16_t port;
+    uint8_t  filterType;
+} BRCFHeadersAsk;
+
+// The driver has one request in flight and moves it once per timeout; a divergence probes the other filter peers once.
+// Four rounds of either across the whole connected pool. When full, the oldest is forgotten and its answer dropped.
+#define CF_HEADERS_ASK_MAX (4 * PEER_MAX_CONNECTIONS)
+
 #if DGB_HEADER_DIFF_CHECK >= 1
 // the most checkpoint difficulty contexts (BRCheckPointContext) a manager uses; the newest are kept
 #define DIFF_V4_CONTEXTS_MAX 4
@@ -473,6 +487,19 @@ struct BRPeerManagerStruct {
     uint8_t  cfTriedCount;               // when all connected filter peers are in here and
                                          // none answered, the whole set is stalled → drop one
                                          // for a fresh peer (self-heal). Reset on batch advance.
+    // CF-UNSOLICITED: every getcfheaders range sent and not yet answered (the driver's and the divergence probes';
+    // the single-height re-check has its own tag, cfCkProbeStop). A cfheaders batch is considered only as the answer
+    // to one of these. Several per peer: a peer slower than the timeout answers the request before the last.
+    BRCFHeadersAsk cfHeadersAsks[CF_HEADERS_ASK_MAX];
+    uint32_t cfHeadersAskSeq;
+    // CF-WINDOW-RESCAN: who stands behind the filter-header chain. For the two network groups that vouch for it
+    // highest, the group and the height it vouches through (0: none). A filter header commits to every one below it,
+    // so agreeing at a height is agreeing through it. Two groups, so the lower of the two is what a second host backs.
+    uint64_t cfBackGroup[2];
+    uint32_t cfBackThrough[2];
+    uint32_t cfRescanHigh;               // highest height a rebuild has sent back to be scanned again in this run
+    uint32_t cfRescanSettled;            // ...and in the runs before it: never sent back again
+    uint8_t  cfRescanCount;              // ...and how many rebuilds did so (CF_RESCAN_MAX)
     // PACED-CONVOY driver B1.3 (spec Part B1 step 3): the block-header tip seen at
     // the END of the previous KeepAlive tick. The getheaders re-kick fires only
     // when the header frontier did NOT advance across a whole tick — unlike the
@@ -1751,6 +1778,9 @@ static void _BRPeerManagerCFRescanAfterGrowthLocked(BRPeerManager *manager, uint
 #endif
 static size_t _BRPeerManagerTrimCFChainLocked(BRPeerManager *manager);
 static int _BRPeerManagerReanchorAtFloorLocked(BRPeerManager *manager, int force);
+static void _BRPeerManagerReanchorDisagreedLocked(BRPeerManager *manager);
+static void _cfHeadersAskForgetLocked(BRPeerManager *manager, const BRPeer *peer);
+static void _cfRewindUnbackedLocked(BRPeerManager *manager, uint32_t atMost);
 // Defined near BRPeerManagerRequestCompactFilters; forward-declared so the Phase 2
 // buffered-drain trampolines (_cfBufEval, above BRPeerManagerKeepAlive) and
 // BRPeerManagerKeepAlive's residual re-request driver can both use it.
@@ -1773,6 +1803,7 @@ static int _BRPeerManagerConnectedFilterPeerCount(BRPeerManager *manager); // de
 // An address's network group: an IPv4 address's /16, any other address's /32 -- the grouping DigiByte
 // Core uses to keep its connections diverse, so that addresses one operator holds count once. The one
 // copy of the rule: reject quorums (_BRPeerNetGroup) and the G5-QUORUM host counts both use it.
+static int _cfConvoyScanArmed(BRPeerManager *manager); // defined below
 static uint64_t _BRAddressNetGroup(UInt128 address)
 {
     const UInt128 *a = &address;
@@ -1785,12 +1816,56 @@ static uint64_t _BRAddressNetGroup(UInt128 address)
            ((uint64_t)a->u8[2] << 8) | a->u8[3];
 }
 static void _cfCkNotePeerHeightLocked(BRPeerManager *manager, BRPeer *peer, uint32_t height); // G5-QUORUM, defined below
+
+// CF-WINDOW-RESCAN: `peer` agrees with our filter-header chain at `through`, and so with all of it up to there.
+// Caller holds manager->lock.
+static void _cfBackNoteLocked(BRPeerManager *manager, const BRPeer *peer, uint32_t through)
+{
+    uint64_t g = _BRAddressNetGroup(peer->address);
+    int i = (manager->cfBackThrough[1] < manager->cfBackThrough[0]) ? 1 : 0;   // the lower of the two
+
+    if (manager->cfBackThrough[0] > 0 && manager->cfBackGroup[0] == g) i = 0;
+    else if (manager->cfBackThrough[1] > 0 && manager->cfBackGroup[1] == g) i = 1;
+    if (through <= manager->cfBackThrough[i]) return;
+    manager->cfBackGroup[i] = g;
+    manager->cfBackThrough[i] = through;
+}
+
+// The chain now ends at `through` (0: it was replaced, nobody vouches for the new one). Caller holds manager->lock.
+static void _cfBackCutLocked(BRPeerManager *manager, uint32_t through)
+{
+    for (int i = 0; i < 2; i++) if (manager->cfBackThrough[i] > through) manager->cfBackThrough[i] = through;
+}
+
+// The lowest height a rebuild of the filter-header chain must scan again: the first one in the chain that neither a
+// compiled pin the chain matches nor a second host stands behind. Never below what this ledger scans, nor inside a band
+// already surfaced. 0 when there is no chain or no scan. Caller holds manager->lock.
+static uint32_t _cfUnbackedFromLocked(BRPeerManager *manager)
+{
+    const BRCompactFilterChain *chain = manager->compactFilterChain;
+    if (! chain || ! _cfConvoyScanArmed(manager)) return 0;
+
+    uint32_t from = BRCompactFilterChainStartHeight(chain), next = BRCompactFilterChainNextHeight(chain);
+    uint32_t second = manager->cfBackThrough[0] < manager->cfBackThrough[1] ? manager->cfBackThrough[0]
+                                                                           : manager->cfBackThrough[1];
+    if (second + 1 > from) from = second + 1;
+    if (manager->params->standardPort == BRMainNetParams.standardPort && next > 0) {
+        const BRCFCheckpoint *cp = BRCFHighestCheckpointAtOrBelow(next - 1);
+        while (cp && cp->height >= from) {
+            if (UInt256Eq(BRCompactFilterChainHeader(chain, cp->height), cp->filterHeader)) { from = cp->height + 1; break; }
+            cp = BRCFHighestCheckpointAtOrBelow(cp->height - 1);
+        }
+    }
+    if (from < BRCFScanLedgerStartHeight(&manager->cfLedger)) from = BRCFScanLedgerStartHeight(&manager->cfLedger);
+    if (from < BRCFScanLedgerAbandonedBelow(&manager->cfLedger)) from = BRCFScanLedgerAbandonedBelow(&manager->cfLedger);
+    return from;
+}
 static void _BRPeerManagerCFCheckptRecheckLocked(BRPeerManager *manager); // G5-QUORUM, defined below
 static int _cfCkTakeProbeAnswerLocked(BRPeerManager *manager, BRPeer *peer, uint8_t filterType, UInt256 stopHash,
                                       UInt256 prevFilterHeader, const UInt256 *filterHashes, size_t count); // G5-QUORUM
 static void _BRPeerManagerProbeOtherFilterPeersForCFHeaders(BRPeerManager *manager, BRPeer *current,
                                                             uint8_t filterType, uint32_t startHeight,
-                                                            UInt256 stopHash);
+                                                            uint32_t stopHeight, UInt256 stopHash);
 
 // ---- PACED-CONVOY FETCH: the two window predicates -------------------------
 // (spec 2026-07-28-paced-convoy-fetch-design.md, Part A)
@@ -5949,6 +6024,55 @@ static void _BRPeerManagerDropStalledFilterPeer(BRPeerManager *manager)
 // from the gate condition), and the CONTINUITY PROBE sends via
 // _BRPeerManagerProbeOtherFilterPeersForCFHeaders -> BRPeerSendGetCFHeaders
 // directly, never through here.
+
+// CF-UNSOLICITED. Remember that `peer` is asked for the filter headers [start .. stop]. Caller holds manager->lock.
+static void _cfHeadersAskNoteLocked(BRPeerManager *manager, const BRPeer *peer, uint8_t filterType, uint32_t start,
+                                    uint32_t stop, UInt256 stopHash)
+{
+    size_t k = 0;
+    for (size_t i = 1; i < CF_HEADERS_ASK_MAX && manager->cfHeadersAsks[k].seq != 0; i++) {
+        if (manager->cfHeadersAsks[i].seq < manager->cfHeadersAsks[k].seq) k = i;   // a free slot, else the oldest
+    }
+    manager->cfHeadersAsks[k] = (BRCFHeadersAsk) { .address = peer->address, .port = peer->port,
+        .filterType = filterType, .start = start, .stop = stop, .stopHash = stopHash, .seq = ++manager->cfHeadersAskSeq };
+}
+
+// Send getcfheaders [start .. stop] to `peer`. Every getcfheaders whose answer may extend, anchor or contradict the
+// chain goes out through here. Caller holds manager->lock.
+static void _cfHeadersAskLocked(BRPeerManager *manager, BRPeer *peer, uint8_t filterType, uint32_t start, uint32_t stop,
+                                UInt256 stopHash)
+{
+    _cfHeadersAskNoteLocked(manager, peer, filterType, start, stop, stopHash);
+    BRPeerSendGetCFHeaders(peer, filterType, start, stopHash);
+}
+
+// Forget what `peer` was asked (its connection is new), or with NULL what everyone was (the chain the questions were
+// about is gone). Caller holds manager->lock.
+static void _cfHeadersAskForgetLocked(BRPeerManager *manager, const BRPeer *peer)
+{
+    for (size_t i = 0; i < CF_HEADERS_ASK_MAX; i++) {
+        BRCFHeadersAsk *a = &manager->cfHeadersAsks[i];
+        if (! peer || (UInt128Eq(a->address, peer->address) && a->port == peer->port)) a->seq = 0;
+    }
+}
+
+// Is this cfheaders batch the whole answer to a request `peer` still owes us? If so take the request off the list, so
+// that it is answered once, and return 1 with it in `ask`. Caller holds manager->lock.
+static int _cfHeadersAskTakeLocked(BRPeerManager *manager, const BRPeer *peer, uint8_t filterType, UInt256 stopHash,
+                                   size_t count, BRCFHeadersAsk *ask)
+{
+    for (size_t i = 0; i < CF_HEADERS_ASK_MAX; i++) {
+        BRCFHeadersAsk *a = &manager->cfHeadersAsks[i];
+        if (a->seq == 0 || a->port != peer->port || ! UInt128Eq(a->address, peer->address)) continue;
+        if (a->filterType != filterType || ! UInt256Eq(a->stopHash, stopHash)) continue;
+        if (count != (size_t)(a->stop - a->start) + 1) continue;
+        *ask = *a;
+        a->seq = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static void _BRPeerManagerRequestNextCFHeaders(BRPeerManager *manager, BRPeer *peer, int isConvoyAdvance)
 {
     if (!_BRPeerManagerPeerSupportsCompactFilters(manager, peer)) return;
@@ -6034,6 +6158,8 @@ static void _BRPeerManagerRequestNextCFHeaders(BRPeerManager *manager, BRPeer *p
             manager->autoFetchCFiltersStart    = restart;
             manager->autoFetchCFiltersThrough  = restart > 0 ? restart - 1 : 0;
             _BRPeerManagerReinitCFLedgerLocked(manager, restart);   // keeps a band surfaced this tick
+            _cfHeadersAskForgetLocked(manager, NULL);
+            _cfBackCutLocked(manager, 0);
             _BRPeerManagerClearSolicitedBlocksLocked(manager); // C1: in-flight solicitations belong to the scan just replaced
 #if CF_LEDGER_DRIVE_REREQUEST
             BRCFScanLedgerClearFilterBuffer(&manager->cfLedger);
@@ -6113,7 +6239,7 @@ static void _BRPeerManagerRequestNextCFHeaders(BRPeerManager *manager, BRPeer *p
 
     peer_log(reqPeer, "cfheaders: requesting [%u..%u] (%u headers)",
              next, batchEnd, batchEnd - next + 1);
-    BRPeerSendGetCFHeaders(reqPeer, filterType, next, stopHash);
+    _cfHeadersAskLocked(manager, reqPeer, filterType, next, batchEnd, stopHash);
     _cfServedNoteSend(manager, reqPeer, CF_SERVED_HDR);   // OWNNODE-LIVE
     manager->cfHeadersRequestedThrough = batchEnd;
     manager->cfHeadersRequestTime = time(NULL);
@@ -6148,7 +6274,7 @@ static int _cfDisagreedContains(BRPeerManager *manager, const BRPeer *p)
 // skipped, so this can't storm. Assumes manager->lock is held.
 static void _BRPeerManagerProbeOtherFilterPeersForCFHeaders(BRPeerManager *manager, BRPeer *current,
                                                             uint8_t filterType, uint32_t startHeight,
-                                                            UInt256 stopHash)
+                                                            uint32_t stopHeight, UInt256 stopHash)
 {
     for (size_t i = array_count(manager->connectedPeers); i > 0; i--) {
         BRPeer *p = manager->connectedPeers[i - 1];
@@ -6160,7 +6286,7 @@ static void _BRPeerManagerProbeOtherFilterPeersForCFHeaders(BRPeerManager *manag
 
         peer_log(p, "cfheaders: probing contested batch [%u..stop %s] to confirm divergence",
                  startHeight, log_u256_hex_encode(stopHash));
-        BRPeerSendGetCFHeaders(p, filterType, startHeight, stopHash);
+        _cfHeadersAskLocked(manager, p, filterType, startHeight, stopHeight, stopHash);
     }
 }
 
@@ -6256,6 +6382,50 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
     }
 #endif
 
+#ifndef CF_UNSOLICITED_UNFIXED
+    // CF-UNSOLICITED. INVARIANT: a batch enters the filter-header chain only as the answer to a request of ours: the
+    // peer we asked (address and port), a request it has not answered yet, the whole range asked for, and a stop block
+    // that is still our main chain's at that height. That holds for a new chain's first batch and for the divergence
+    // probes too. Anything else is dropped here and touches nothing: not the chain, not the driver's request (its
+    // timeout and rotation run on), not the peer's standing, because an honest answer can arrive after we moved on.
+    BRCFHeadersAsk ask;
+    if (! _cfHeadersAskTakeLocked(manager, peer, filterType, stopHash, count, &ask)) {
+        peer_log(peer, "cfheaders: %zu header(s) ending at %s answer no request to this peer — ignoring", count,
+                 log_u256_hex_encode(stopHash));
+        _cfServedNoteAnswered(manager, peer, CF_SERVED_HDR);   // OWNNODE-LIVE: it did send headers, perhaps late
+        MGR_UNLOCK(manager);
+        return;
+    }
+    // The driver's request in flight, not one it has moved on from: when its answer is of no use, ask again at once.
+    int current = (ask.stop == manager->cfHeadersRequestedThrough && UInt128Eq(peer->address, manager->cfHeadersPeerAddr));
+#ifndef CF_REORG_REWIND_UNFIXED
+    if (! UInt256Eq(_BRPeerManagerBlockHashAtHeight(manager, ask.stop), stopHash)) {
+        // Asked before a reorg (or a rescan moved the tip): the stop block is not on our best chain now. Not evidence
+        // about the peer, and appending it would put the filter-header chain on the branch the block chain has left.
+        peer_log(peer, "cfheaders: batch ends on block %s at %u, which is not on our best chain — "
+                 "stale, ignoring", log_u256_hex_encode(stopHash), ask.stop);
+        _cfServedNoteAnswered(manager, peer, CF_SERVED_HDR);   // OWNNODE-LIVE: answered; our reorg
+        if (current) manager->cfHeadersRequestedThrough = 0;
+        MGR_UNLOCK(manager);
+        return;
+    }
+#endif
+    {
+        // The chain may have moved since we asked: another peer's answer was appended, or it was truncated.
+        uint32_t expectedStart = manager->compactFilterChain
+                                 ? BRCompactFilterChainNextHeight(manager->compactFilterChain)
+                                 : (manager->autoFetchCFiltersEnabled ? manager->autoFetchCFiltersStart : 0);
+        if (ask.start != expectedStart) {
+            peer_log(peer, "cfheaders: batch start %u != expected %u — stale/misaligned, ignoring",
+                     ask.start, expectedStart);
+            _cfServedNoteAnswered(manager, peer, CF_SERVED_HDR);   // OWNNODE-LIVE: answered; our chain moved
+            if (current) manager->cfHeadersRequestedThrough = 0;
+            MGR_UNLOCK(manager);
+            return;
+        }
+    }
+#else
+    // Reference arm for cf_header_request_kat only: the earlier shape, any peer's batch.
     // Height-alignment guard. Compute the block height this batch claims to cover
     // (stop height − count + 1) and compare it to where our chain expects the next
     // batch to begin. This rejects responses that don't line up — in particular a
@@ -6305,6 +6475,7 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
             }
         }
     }
+#endif
 
     // Lazily allocate the chain on the first batch if persistence hadn't
     // restored one yet. Anchor TOFU-style at the wallet birth height with
@@ -6464,7 +6635,8 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
         if (manager->cfDisagreedCount < CF_DISAGREED_CAP) {
             _BRPeerManagerProbeOtherFilterPeersForCFHeaders(manager, peer, filterType,
                                                             BRCompactFilterChainNextHeight(manager->compactFilterChain),
-                                                            stopHash);
+                                                            BRCompactFilterChainNextHeight(manager->compactFilterChain) +
+                                                            (uint32_t)count - 1, stopHash);
         }
 
         // Task 5 (cfcheckpt-active-rejection) — quorum-reliability. The old
@@ -6528,7 +6700,7 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
             peer_log(peer, "cfheaders: %u peers disagree with our tip — chain is the outlier, "
                      "re-anchoring (attempt %u/%u)",
                      manager->cfDisagreedCount, manager->cfReanchorCount, CF_CONTINUITY_REANCHOR_MAX);
-            _BRPeerManagerReanchorAtFloorLocked(manager, 1);
+            _BRPeerManagerReanchorDisagreedLocked(manager);
             MGR_UNLOCK(manager);
             return;
         }
@@ -6660,7 +6832,7 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
                          "forcing re-anchor (attempt %u/%u)",
                          manager->cfSingleDisagreeRounds,
                          manager->cfReanchorCount, CF_CONTINUITY_REANCHOR_MAX);
-                _BRPeerManagerReanchorAtFloorLocked(manager, 1);
+                _BRPeerManagerReanchorDisagreedLocked(manager);
                 MGR_UNLOCK(manager);
                 return;
             }
@@ -6827,6 +6999,10 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
     // may return fewer than MAX_CFHEADERS_RESULTS); the continuation below then
     // requests the next batch instead of being blocked by a stale guard value.
     manager->cfHeadersRequestedThrough = chainTip;
+#ifndef CF_UNSOLICITED_UNFIXED
+    manager->cfHeadersPeerAddr = peer->address;   // the chain's source is who answered, not who was asked last
+#endif
+    _cfBackNoteLocked(manager, peer, chainTip);   // its batch continued our tip: it agrees with all of the chain
     manager->cfDisagreedCount = 0;   // appended cleanly — clear the disagreement window
     manager->cfSingleDisagreeRounds = 0;   // ...and the single-peer diverged-round counter
     manager->cfLoneStallHeld = 0;          // ...and any lone-peer hold (G5-QUORUM)
@@ -7512,6 +7688,17 @@ static void _BRPeerManagerCFCheckptDisagreedLocked(BRPeerManager *manager, BRPee
     uint32_t chainStart = BRCompactFilterChainStartHeight(manager->compactFilterChain);
     uint32_t from = (h > 999u && h - 999u > chainStart) ? h - 999u : chainStart;
     uint32_t floor = _BRPeerManagerBlockFloor(manager);
+#ifndef CF_WINDOW_RESCAN_UNFIXED
+    // CF-WINDOW-RESCAN: h - 999 holds only if someone compared h - 1000. A re-check asks for one height, the newest
+    // 1000-multiple, and a batch can cross two, so the disagreement may begin lower: go back to the first height that
+    // no pin and no second host stood behind. The rewind is bounded: heights it leaves scanned are not reopened here.
+    if (_cfConvoyScanArmed(manager)) {
+        _cfRewindUnbackedLocked(manager, from);
+        if (BRCFScanLedgerScannedThrough(&manager->cfLedger) >= from) {
+            from = BRCFScanLedgerScannedThrough(&manager->cfLedger) + 1;
+        }
+    }
+#endif
 #ifndef CF_REBUILD_FRONTIER_UNFIXED
     // CF-LEDGER-GAPS (c): scannedThrough never advances over a height that was never requested and
     // evaluated. `from` comes from the disputed height, not from the scan, and the convoy lets the
@@ -7548,6 +7735,8 @@ static void _BRPeerManagerCFCheckptDisagreedLocked(BRPeerManager *manager, BRPee
     manager->autoFetchCFiltersEnabled  = 1;
     manager->autoFetchCFiltersStart    = from;
     manager->autoFetchCFiltersThrough  = from > 0 ? from - 1 : 0;
+    _cfHeadersAskForgetLocked(manager, NULL);
+    _cfBackCutLocked(manager, 0);
     _BRPeerManagerReinitCFLedgerLocked(manager, from);   // keeps a band at or below `from`; one `from` lands inside stays below it
     _BRPeerManagerClearSolicitedBlocksLocked(manager);
 #if CF_LEDGER_DRIVE_REREQUEST
@@ -7631,6 +7820,7 @@ static void _peerRelayedCFCheckpt(void *info, uint8_t filterType, UInt256 stopHa
 #endif
         if (UInt256Eq(BRCompactFilterChainHeader(chain, h), filterHeaders[i])) {
             matched = h;
+            _cfBackNoteLocked(manager, peer, h);
             continue;
         }
         atomic_store_explicit(&manager->cfCheckptDisagreeCount,
@@ -7840,6 +8030,7 @@ static int _cfCkTakeProbeAnswerLocked(BRPeerManager *manager, BRPeer *peer, uint
     int votes = (_cfCkRecordReplier(manager, peer) >= 0);
 #endif
     if (UInt256Eq(theirs, ours)) {
+        _cfBackNoteLocked(manager, peer, h);
 #ifndef CF_CORROBORATE_ACT_UNFIXED
         _cfCkWithdraw(manager, peer, h);   // an agreeing answer withdraws an older dispute
 #endif
@@ -7891,6 +8082,7 @@ static void _BRPeerManagerOnFilterCapablePeerConnected(BRPeerManager *manager, v
     if (!_BRPeerManagerPeerSupportsCompactFilters(manager, peer)) return;
 
     BRPeerSetCompactFilterCallbacks(peer, _peerRelayedCFHeaders, _peerRelayedCFilter, _peerRelayedCFCheckpt);
+    _cfHeadersAskForgetLocked(manager, peer);   // asked on an earlier connection: that answer never comes
     // G5-QUORUM: a lone-peer stall holds the cfheaders driver back; another filter peer arriving is what it waits
     // for, so release the hold and let this peer be asked the contested batch now.
     if (manager->cfLoneStallHeld && ! UInt128Eq(peer->address, manager->cfHeadersPeerAddr)) {
@@ -10728,6 +10920,8 @@ static int _BRPeerManagerReanchorAtFloorLocked(BRPeerManager *manager, int force
     manager->autoFetchCFiltersStart    = restart;
     manager->autoFetchCFiltersThrough  = restart > 0 ? restart - 1 : 0;
     _BRPeerManagerReinitCFLedgerLocked(manager, restart);   // keeps a band surfaced earlier this tick
+    _cfHeadersAskForgetLocked(manager, NULL);
+    _cfBackCutLocked(manager, 0);
     _BRPeerManagerClearSolicitedBlocksLocked(manager); // C1: in-flight solicitations belong to the scan just replaced
 #if CF_LEDGER_DRIVE_REREQUEST
     // Explicit/defensive (Task 5 EDIT 4): stale buffered raw filter bytes from the
@@ -10750,6 +10944,61 @@ static int _BRPeerManagerReanchorAtFloorLocked(BRPeerManager *manager, int force
     BRPeer *fp = _BRPeerManagerAnyFilterCapablePeer(manager);
     if (fp) _BRPeerManagerRequestNextCFHeaders(manager, fp, /*isConvoyAdvance=*/0);
     return 1;
+}
+
+// CF-WINDOW-RESCAN. INVARIANT: when the filter-header chain is replaced because peers disagree with it, every height
+// scanned on the replaced headers that neither a compiled pin nor a second host stood behind is scanned again: its
+// filter was checked against a header only the replaced chain's source gave us. Moves the scan back to the lowest such
+// height, or to `atMost` if that is lower, and stores the ledger before any new chain can be stored.
+//
+// BOUND. Peers that can force rebuilds must not make the wallet scan the same blocks for ever. A run of rebuilds may go
+// back CF_RESCAN_MAX times; a new run starts only above everything the last one sent back (a pin or a second host
+// stands behind that now, or the run was spent and the chain restarted above it), and what an earlier run covered is
+// never sent back again. So no height is scanned again more than CF_RESCAN_MAX times.
+//
+// Caller holds manager->lock and replaces the chain.
+static void _cfRewindUnbackedLocked(BRPeerManager *manager, uint32_t atMost)
+{
+    uint32_t from = _cfUnbackedFromLocked(manager);
+    if (from == 0 || _BRPeerManagerBlockFloor(manager) == 0) return;
+    if (manager->cfRescanHigh > 0 && from > manager->cfRescanHigh) {
+        manager->cfRescanSettled = manager->cfRescanHigh;
+        manager->cfRescanHigh = manager->cfRescanCount = 0;
+    }
+    if (atMost < from) from = atMost;
+#ifndef CF_RESCAN_BOUND_UNFIXED
+    if (from <= manager->cfRescanSettled) from = manager->cfRescanSettled + 1;
+#endif
+    if (from == 0 || from > BRCFScanLedgerScannedThrough(&manager->cfLedger)) return;   // none of it was scanned
+
+#ifndef CF_RESCAN_BOUND_UNFIXED
+    if (manager->cfRescanCount >= CF_RESCAN_MAX) {
+        _peer_log("cf-rescan: %u rebuilds already went back and no second host stands behind the result — heights "
+                  "[%u..%u] are not scanned again\n", manager->cfRescanCount, from,
+                  BRCFScanLedgerScannedThrough(&manager->cfLedger));
+        return;
+    }
+#endif
+    if (manager->cfRescanCount < UINT8_MAX) manager->cfRescanCount++;
+    if (manager->cfLedger.requestedThrough > manager->cfRescanHigh) manager->cfRescanHigh = manager->cfLedger.requestedThrough;
+    _peer_log("cf-rescan: heights [%u..%u] were scanned on headers no second host stood behind — scanning them again\n",
+              from, BRCFScanLedgerScannedThrough(&manager->cfLedger));
+    BRCFScanLedgerRewindTo(&manager->cfLedger, from);
+    if (manager->autoFetchCFiltersThrough >= from) manager->autoFetchCFiltersThrough = from - 1;
+    _BRPeerManagerPersistCFLedgerLocked(manager);
+}
+
+// Replace the filter-header chain because peers disagree with it (the quorum, or the lone-peer rounds).
+// Caller holds manager->lock.
+static void _BRPeerManagerReanchorDisagreedLocked(BRPeerManager *manager)
+{
+#ifndef CF_WINDOW_RESCAN_UNFIXED
+    _cfRewindUnbackedLocked(manager, UINT32_MAX);
+    // A scan that now resumes below the resident blocks is surfaced by the first call, which then replaces nothing.
+    if (! _BRPeerManagerReanchorAtFloorLocked(manager, 1)) _BRPeerManagerReanchorAtFloorLocked(manager, 1);
+#else
+    _BRPeerManagerReanchorAtFloorLocked(manager, 1);
+#endif
 }
 
 // The block chain reorganised: every block from height `forkNext` up was replaced
@@ -10830,6 +11079,7 @@ static void _BRPeerManagerCFFollowReorgLocked(BRPeerManager *manager, uint32_t f
     manager->cfSingleDisagreeRounds    = 0;
 
     if (BRCompactFilterChainTruncate(chain, forkNext)) {
+        _cfBackCutLocked(manager, forkNext - 1);
         // Same lock-held contract as the saves in _peerRelayedCFHeaders: the bridge
         // copies the chain under this lock.
         if (manager->saveFilterHeaders) manager->saveFilterHeaders(manager->saveFilterHeadersInfo, chain);
@@ -11024,6 +11274,7 @@ void BRPeerManagerSetCompactFilterChain(BRPeerManager *manager, BRCompactFilterC
         BRCompactFilterChainFree(manager->compactFilterChain);
     }
     manager->compactFilterChain = chain;
+    _cfBackCutLocked(manager, 0);   // a stored chain does not say who stood behind it
     MGR_UNLOCK(manager);
 }
 

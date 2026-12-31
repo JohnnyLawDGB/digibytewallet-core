@@ -765,6 +765,9 @@ struct BRPeerManagerStruct {
     UInt128  pinnedAddr;
     uint16_t pinnedPort;
     int      pinnedExclusive;
+    // Only the pinned node may be dialled, said on its own (BRPeerManagerSetPinnedOnly): it outlives the
+    // pin, so with no pin nobody is dialled. calloc's 0 is off, and nothing else sets it.
+    int      pinnedOnly;
     // The network's canon addresses (BRPeerCanonAddrs), parsed once in BRPeerManagerNewEx from
     // params: the candidate list's protected peers are these on params->standardPort, plus the pin
     // (BRPeerListCap.h).
@@ -1230,6 +1233,26 @@ static void _setApplyFreeCheckpointOnly(void *info, void *block)
     if (BRSetGet(manager->blocks, block) != block && BRSetGet(manager->orphans, block) != block) {
         BRMerkleBlockFree(block);
     }
+}
+
+// Whether the platform said "only the pinned node" (BRPeerManagerSetPinnedOnly). Caller holds manager->lock.
+static int _BRPeerManagerPinnedOnly(const BRPeerManager *manager)
+{
+#ifndef PINNED_ONLY_UNFIXED
+    return manager->pinnedOnly;
+#else
+    (void)manager;   // RED ARM SEAM (own_node_only_kat): the intent is not read, only the pin's own flag
+    return 0;
+#endif
+}
+
+// The one answer to "may this address be dialled": any, unless the wallet is held to the pinned node, by
+// the pin's exclusive flag or by the intent; then the pin alone, and nobody when there is none. Caller
+// holds manager->lock.
+static int _BRPeerManagerMayDial(const BRPeerManager *manager, UInt128 address, uint16_t port)
+{
+    if (! manager->pinnedExclusive && ! _BRPeerManagerPinnedOnly(manager)) return 1;
+    return BRPeerIsPinned(manager->pinnedAddr, manager->pinnedPort, address, port);
 }
 
 // Moves the list's protected peers (the pin, the canon on the standard port) to its front, so the
@@ -2259,8 +2282,14 @@ static void _peerConnected(void *info)
     // until the next block or KeepAlive tick refreshes the pushed verdict.
     BRPeerSetConvoyHdrGated(peer, CF_CONVOY_HDR_GATED(manager));
     
+    // Second line behind the dial gate: a dial that was already under way when "only the pinned node" was
+    // turned on ends here, before it can become the download peer.
+    if (_BRPeerManagerPinnedOnly(manager) && ! _BRPeerManagerMayDial(manager, peer->address, peer->port)) {
+        peer_log(peer, "only the pinned node is allowed");
+        BRPeerDisconnectTagged(peer, BR_DISC_TAG_PINNED_ONLY);
+    }
     // TODO: XXX does this work with 0.11 pruned nodes?
-    if ((peer->services & manager->params->services) != manager->params->services) {
+    else if ((peer->services & manager->params->services) != manager->params->services) {
         peer_log(peer, "unsupported node type");
         BRPeerDisconnectTagged(peer, BR_DISC_TAG_UNUSABLE_PEER);
     }
@@ -2467,6 +2496,7 @@ static BRPeer *_BRPeerManagerNextDownloadPeer(BRPeerManager *manager, const BRPe
         BRPeer *p = manager->connectedPeers[i - 1];
 
         if (p == gone || BRPeerConnectStatus(p) != BRPeerStatusConnected || ! BRPeerCompletedHandshake(p)) continue;
+        if (_BRPeerManagerPinnedOnly(manager) && ! _BRPeerManagerMayDial(manager, p->address, p->port)) continue; // closing
         if (! best || BRPeerLastBlock(p) > BRPeerLastBlock(best) ||
             (BRPeerLastBlock(p) == BRPeerLastBlock(best) && BRPeerPingTime(p) < BRPeerPingTime(best))) best = p;
     }
@@ -6736,7 +6766,7 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
             // other than the source's releases it, so a canon node behind the same tunnel
             // IP as the lone peer waits out the hold (at most 600 s plus the timeout).
             int loneRefused = 0;
-            int ownNodeOnly = manager->pinnedExclusive && manager->pinnedPort != 0 &&
+            int ownNodeOnly = (manager->pinnedExclusive || _BRPeerManagerPinnedOnly(manager)) && manager->pinnedPort != 0 &&
                               BRPeerIsPinned(manager->pinnedAddr, manager->pinnedPort, peer->address, peer->port);
             int aboveTable = manager->params->standardPort == BRMainNetParams.standardPort &&
                              contestedHeight > BRCFTopCheckpointHeight();
@@ -8204,6 +8234,32 @@ BRPeerStatus BRPeerManagerConnectStatus(BRPeerManager *manager)
     return status;
 }
 
+// While only the pinned node is allowed, hang up on every other peer, dialling or connected. Their
+// disconnects run on their own threads as usual. A no-op otherwise. Caller holds manager->lock.
+static void _BRPeerManagerDropUnpinnedLocked(BRPeerManager *manager)
+{
+    if (! _BRPeerManagerPinnedOnly(manager)) return;
+
+    for (size_t i = array_count(manager->connectedPeers); i > 0; i--) {
+        BRPeer *p = manager->connectedPeers[i - 1];
+
+        if (_BRPeerManagerMayDial(manager, p->address, p->port)) continue;
+        // The deadline too: a dial whose thread has not opened its socket yet has nothing to close.
+        BRPeerScheduleDisconnectTagged(p, 0, BR_DISC_TAG_PINNED_ONLY);
+        BRPeerDisconnectTagged(p, BR_DISC_TAG_PINNED_ONLY);
+    }
+}
+
+// Say whether the pinned node is the only peer this wallet may use (declaration in BRPeerManager.h).
+void BRPeerManagerSetPinnedOnly(BRPeerManager *manager, int only)
+{
+    assert(manager != NULL);
+    MGR_LOCK(manager);
+    manager->pinnedOnly = only ? 1 : 0;
+    _BRPeerManagerDropUnpinnedLocked(manager);
+    MGR_UNLOCK(manager);
+}
+
 // Pin a user-paired own-node as a reserved, never-churn-evicted CF peer. exclusive
 // != 0 makes the dialer contact ONLY this node. Takes manager->lock itself (the JNI
 // caller holds the separate PEER_GUARD, not this lock). port == 0 clears the pin.
@@ -8214,6 +8270,7 @@ void BRPeerManagerSetPinnedPeer(BRPeerManager *manager, UInt128 addr, uint16_t p
     manager->pinnedAddr = addr;
     manager->pinnedPort = port;
     manager->pinnedExclusive = exclusive ? 1 : 0;
+    _BRPeerManagerDropUnpinnedLocked(manager);
     MGR_UNLOCK(manager);
 }
 
@@ -8226,6 +8283,7 @@ void BRPeerManagerClearPinnedPeer(BRPeerManager *manager)
     manager->pinnedAddr = UINT128_ZERO;
     manager->pinnedPort = 0;
     manager->pinnedExclusive = 0;
+    _BRPeerManagerDropUnpinnedLocked(manager);
     MGR_UNLOCK(manager);
 }
 
@@ -8430,6 +8488,7 @@ void BRPeerManagerConnect(BRPeerManager *manager)
     for (size_t i = array_count(manager->connectedPeers); i > 0; i--) {
         BRPeer *p = manager->connectedPeers[i - 1];
 
+        if (_BRPeerManagerPinnedOnly(manager) && ! _BRPeerManagerMayDial(manager, p->address, p->port)) continue;
         if (BRPeerConnectStatus(p) == BRPeerStatusConnecting) BRPeerConnect(p);
     }
     
@@ -8458,7 +8517,8 @@ void BRPeerManagerConnect(BRPeerManager *manager)
                            _BRPeerManagerCountLiveFilterPeers(manager) == 0);
         }
 
-		if (cfExhausted &&
+        // No discovery while only the pinned node is allowed: a seed's answer could not be dialled.
+		if (cfExhausted && ! _BRPeerManagerPinnedOnly(manager) &&
 		    ((array_count(manager->peers) < (4 * manager->maxConnectCount)) ||
 			((manager->peers[manager->maxConnectCount - 1].timestamp + 3*24*60*60) < now))) {
             _BRPeerManagerFindPeers(manager);
@@ -8506,9 +8566,7 @@ void BRPeerManagerConnect(BRPeerManager *manager)
                                array_count(manager->connectedPeers) < manager->maxConnectCount; k++) {
                 // Exclusive-pin mode: contact ONLY the pinned own-node (it is dialed
                 // by the reserved-slot block above); skip every other candidate.
-                if (manager->pinnedExclusive &&
-                    ! BRPeerIsPinned(manager->pinnedAddr, manager->pinnedPort,
-                                     manager->peers[k].address, manager->peers[k].port)) continue;
+                if (! _BRPeerManagerMayDial(manager, manager->peers[k].address, manager->peers[k].port)) continue;
                 if ((manager->peers[k].services & SERVICES_NODE_COMPACT_FILTERS) != SERVICES_NODE_COMPACT_FILTERS)
                     continue;
 
@@ -8587,9 +8645,7 @@ void BRPeerManagerConnect(BRPeerManager *manager)
             // First pass: CF-capable peers only
             for (size_t k = 0; k < totalAvail && added < 100; k++) {
                 // Exclusive-pin mode: only the pinned own-node may enter the shotgun list.
-                if (manager->pinnedExclusive &&
-                    ! BRPeerIsPinned(manager->pinnedAddr, manager->pinnedPort,
-                                     manager->peers[k].address, manager->peers[k].port)) continue;
+                if (! _BRPeerManagerMayDial(manager, manager->peers[k].address, manager->peers[k].port)) continue;
                 if (_BRPeerManagerShotgunPenalized(manager, &manager->peers[k], now)) continue;
                 if ((manager->peers[k].services & SERVICES_NODE_COMPACT_FILTERS) == SERVICES_NODE_COMPACT_FILTERS) {
                     array_add(peers, manager->peers[k]);
@@ -8598,9 +8654,7 @@ void BRPeerManagerConnect(BRPeerManager *manager)
             }
             // Second pass: fill remaining slots with any peer
             for (size_t k = 0; k < totalAvail && added < 100; k++) {
-                if (manager->pinnedExclusive &&
-                    ! BRPeerIsPinned(manager->pinnedAddr, manager->pinnedPort,
-                                     manager->peers[k].address, manager->peers[k].port)) continue;
+                if (! _BRPeerManagerMayDial(manager, manager->peers[k].address, manager->peers[k].port)) continue;
                 if (_BRPeerManagerShotgunPenalized(manager, &manager->peers[k], now)) continue;
                 if ((manager->peers[k].services & SERVICES_NODE_COMPACT_FILTERS) != SERVICES_NODE_COMPACT_FILTERS) {
                     array_add(peers, manager->peers[k]);
@@ -8630,6 +8684,14 @@ void BRPeerManagerConnect(BRPeerManager *manager)
             for (size_t j = array_count(manager->connectedPeers); i != SIZE_MAX && j > 0; j--) {
                 if (! BRPeerEq(&peers[i], manager->connectedPeers[j - 1])) continue;
                 array_rm(peers, i); // already in connectedPeers
+                i = SIZE_MAX;
+            }
+
+            // The list was built before this loop, and a dial that could not start gives the lock up
+            // (_BRPeerManagerDialNotStarted), so "only the pinned node" may have been turned on since.
+            if (i != SIZE_MAX && _BRPeerManagerPinnedOnly(manager) &&
+                ! _BRPeerManagerMayDial(manager, peers[i].address, peers[i].port)) {
+                array_rm(peers, i);
                 i = SIZE_MAX;
             }
             

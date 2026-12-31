@@ -662,8 +662,18 @@ BRPeerStatus BRPeerManagerConnectStatus(BRPeerManager *manager);
 // manager->lock internally; call them from the JNI layer (which holds PEER_GUARD).
 void BRPeerManagerSetPinnedPeer(BRPeerManager *manager, UInt128 addr, uint16_t port, int exclusive);
 
-// Clear any pinned own-node, reverting to normal dial/eviction behavior.
+// Clear any pinned own-node, reverting to normal dial/eviction behavior (unless only the pinned node is
+// allowed, below: that intent stays, and nobody is dialled).
 void BRPeerManagerClearPinnedPeer(BRPeerManager *manager);
+
+// Say whether the pinned node is the ONLY peer this wallet may use (OWN-NODE-EXCLUSIVE-UNRESOLVED). Separate
+// from the pin on purpose: while only != 0 the manager dials the pinned peer and no other, does no DNS
+// discovery, and with no pin (the node's address is not known yet) dials nobody. Set and clear the pin as
+// the address comes and goes; neither changes this. Turning it on, or moving the pin while it is on, hangs
+// up on every other peer. Off (the default) leaves the exclusive flag of BRPeerManagerSetPinnedPeer as the
+// only rule, as before this function existed. Say it before the first BRPeerManagerConnect of a manager.
+// Takes manager->lock.
+void BRPeerManagerSetPinnedOnly(BRPeerManager *manager, int only);
 
 // Compact-filter status of the peer at addr:port, for the own-node connectivity UI:
 // one of BR_CF_PEER_{UNKNOWN,CONNECTING,CONNECTED_NOT_SERVING,SERVING} (see

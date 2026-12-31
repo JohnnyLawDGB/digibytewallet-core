@@ -334,11 +334,14 @@ Remarks:
    continuity failure restarts the count. */
 #define CF_REANCHOR_REFUND_CLEAN_APPENDS 3
 
-/* CF-WINDOW-RESCAN. How many rebuilds of the filter-header chain may send the scan back
-   over heights it already covered before a pin or a second host stands behind the result
+/* CF-WINDOW-RESCAN. A rebuild that several hosts are behind always has the last
+   CF_REBUILD_WINDOW filter headers' heights scanned again (the step of the cfcheckpt
+   comparison). Below that, CF_RESCAN_MAX rebuilds may send the scan back over heights it
+   already covered before a pin or a second host stands behind the result
    (_cfRewindUnbackedLocked). Only heights whose block is still resident can be scanned
-   again; the pruner keeps more than SAVE_BLOCK_COUNT blocks, and any part below that is
-   surfaced as a gap, not left reading as scanned. */
+   again; the pruner keeps more than SAVE_BLOCK_COUNT blocks. When several hosts are behind
+   the rebuild the part below that is surfaced as a gap; on one host's word it is left. */
+#define CF_REBUILD_WINDOW 1000u
 #define CF_RESCAN_MAX 3
 
 /* Task 5 (cfcheckpt-active-rejection) — quorum-reliability. The old

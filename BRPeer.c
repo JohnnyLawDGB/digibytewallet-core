@@ -1324,6 +1324,7 @@ static int _BRPeerAcceptGetdataMessage(BRPeer *peer, const uint8_t *msg, size_t 
                     tx = ctx->requestedTx ? ctx->requestedTx(ctx->info, hash) : NULL;
 
                     if (tx && BRTransactionSize(tx) < TX_MAX_SIZE) {
+#ifdef GETDATA_TX_LOG_UNFIXED
                         uint8_t buf[BR_VLA_LEN(BRTransactionSerialize(tx, NULL, 0))];
                         size_t bufLen = BRTransactionSerialize(tx, buf, sizeof(buf));
                         char txHex[bufLen*2 + 1];
@@ -1334,6 +1335,21 @@ static int _BRPeerAcceptGetdataMessage(BRPeer *peer, const uint8_t *msg, size_t 
 
                         peer_log(peer, "publishing tx: %s", txHex);
                         BRPeerSendMessage(peer, buf, bufLen, tx->is_dandelion ? MSG_DANDELION_TX : MSG_TX);
+#else
+                        // Two rules. The log is written in release builds too, so it never holds the
+                        // transaction, only its keyed tag. And the bytes are built on the heap: a
+                        // transaction may be near TX_MAX_SIZE and this runs on the peer's own thread.
+                        size_t bufLen = BRTransactionSerialize(tx, NULL, 0);
+                        uint8_t *buf = (bufLen > 0) ? malloc(bufLen) : NULL;
+
+                        if (buf) {
+                            bufLen = BRTransactionSerialize(tx, buf, bufLen);
+                            peer_log(peer, "publishing tx: %s, %zu bytes", BR_LOG_TX(tx->txHash), bufLen);
+                            BRPeerSendMessage(peer, buf, bufLen, tx->is_dandelion ? MSG_DANDELION_TX : MSG_TX);
+                            free(buf);
+                        }
+                        else peer_log(peer, "could not serve tx: %s", BR_LOG_TX(tx->txHash));
+#endif
                         // The served object is a private copy made under the manager lock; it is
                         // this handler's to release once it has been sent.
                         BRTransactionFree(tx);

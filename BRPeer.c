@@ -1336,19 +1336,18 @@ static int _BRPeerAcceptGetdataMessage(BRPeer *peer, const uint8_t *msg, size_t 
                         peer_log(peer, "publishing tx: %s", txHex);
                         BRPeerSendMessage(peer, buf, bufLen, tx->is_dandelion ? MSG_DANDELION_TX : MSG_TX);
 #else
-                        // Two rules. The log is written in release builds too, so it never holds the
-                        // transaction, only its keyed tag. And the bytes are built on the heap: a
-                        // transaction may be near TX_MAX_SIZE and this runs on the peer's own thread.
+                        // Two rules. The log is written in release builds too, so it holds the transaction's
+                        // keyed tag and nothing else, its size included: a size and a time can single it
+                        // out in a block. And the bytes are built on the heap: a transaction may be near
+                        // TX_MAX_SIZE and this runs on the peer's own thread.
                         size_t bufLen = BRTransactionSerialize(tx, NULL, 0);
                         uint8_t *buf = (bufLen > 0) ? malloc(bufLen) : NULL;
 
-                        if (buf) {
-                            bufLen = BRTransactionSerialize(tx, buf, bufLen);
-                            peer_log(peer, "publishing tx: %s, %zu bytes", BR_LOG_TX(tx->txHash), bufLen);
-                            BRPeerSendMessage(peer, buf, bufLen, tx->is_dandelion ? MSG_DANDELION_TX : MSG_TX);
-                            free(buf);
-                        }
-                        else peer_log(peer, "could not serve tx: %s", BR_LOG_TX(tx->txHash));
+                        if (! buf) goto not_served;
+                        bufLen = BRTransactionSerialize(tx, buf, bufLen);
+                        peer_log(peer, "publishing tx: %s", BR_LOG_TX(tx->txHash));
+                        BRPeerSendMessage(peer, buf, bufLen, tx->is_dandelion ? MSG_DANDELION_TX : MSG_TX);
+                        free(buf);
 #endif
                         // The served object is a private copy made under the manager lock; it is
                         // this handler's to release once it has been sent.
@@ -1357,7 +1356,10 @@ static int _BRPeerAcceptGetdataMessage(BRPeer *peer, const uint8_t *msg, size_t 
                         break;
                     }
 
-                    if (tx) { BRTransactionFree(tx); tx = NULL; }   // too large to serve: still our copy
+#ifndef GETDATA_TX_LOG_UNFIXED
+                not_served:
+#endif
+                    if (tx) { BRTransactionFree(tx); tx = NULL; }   // too large, or no memory: still our copy
 
                     // fall through
                 default:
@@ -2413,9 +2415,8 @@ static void *_peerThreadRoutine(void *arg)
                         BRSHA256_2(&hash, payload, msgLen);
                         
                         if (UInt32GetLE(&hash) != checksum) { // verify checksum
-                            peer_log(peer, "error reading %s, invalid checksum %x, expected %x, payload length:%"PRIu32
-                                     ", SHA256_2:%s", type, UInt32GetLE(&hash), checksum, msgLen,
-                                     log_u256_hex_encode(hash));
+                            peer_log(peer, "error reading %s, invalid checksum %x, expected %x, payload length:%"PRIu32,
+                                     type, UInt32GetLE(&hash), checksum, msgLen); // not the whole hash: a tx's is its txid
                             error = EPROTO;
                             _BRPeerNoteClose(ctx, BR_CLOSE_LOCAL_PROTOCOL); // LEDGER
                         }

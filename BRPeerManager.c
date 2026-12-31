@@ -7246,20 +7246,12 @@ static void _peerRelayedCFilter(void *info, uint8_t filterType, UInt256 blockHas
     // during catch-up that flooded logd and plausibly starved the binder buffer
     // on the acceptance rig (2026-07-26). Scan progress is already covered by the
     // `cf-ledger: scannedThrough=…` counts, so only log the rare, interesting
-    // event: an actual match (how many elements matched, the filter's byte size,
-    // and the first element as hex to cross-check against the block's outputs).
+    // event: an actual match (how many elements were asked, and the filter's byte
+    // size). Never an element: it is one of the wallet's addresses, and this log
+    // is written in release builds.
     if (hit) {
         peer_log(peer, "cfilter: block %u — matched %zu wallet element(s) vs %zu-byte filter",
                  b->height, feCount, encodedLen);
-        if (feCount > 0 && fe->elementLens && fe->elements) {
-            const uint8_t *e0 = fe->elements[0];
-            size_t l0 = fe->elementLens[0];
-            char hx[2*40 + 1];
-            size_t hn = (l0 < 40 ? l0 : 40);
-            for (size_t k = 0; k < hn; k++) sprintf(&hx[k*2], "%02x", e0[k]);
-            hx[hn*2] = '\0';
-            peer_log(peer, "cfilter:   sample wallet element[0] len=%zu spk=%s", l0, hx);
-        }
     }
     // NOTE: fe is the manager-owned cache — freeing it here would dangle
     // manager->cfElems and the NEXT arrival would use-after-free it.

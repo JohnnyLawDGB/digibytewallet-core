@@ -332,6 +332,20 @@ typedef struct {
     int      used;
 } BRCFSolicitedBlock;
 
+// CF-UNSOLICITED: one getcfheaders range in flight. `seq` orders them (0: free slot).
+typedef struct {
+    UInt128  address;
+    UInt256  stopHash;
+    uint32_t start, stop;
+    uint32_t seq;
+    uint16_t port;
+    uint8_t  filterType;
+} BRCFHeadersAsk;
+
+// The driver has one request in flight and moves it once per timeout; a divergence probes the other filter peers once.
+// Four rounds of either across the whole connected pool. When full, the oldest is forgotten and its answer dropped.
+#define CF_HEADERS_ASK_MAX (4 * PEER_MAX_CONNECTIONS)
+
 #if DGB_HEADER_DIFF_CHECK >= 1
 // the most checkpoint difficulty contexts (BRCheckPointContext) a manager uses; the newest are kept
 #define DIFF_V4_CONTEXTS_MAX 4
@@ -473,6 +487,11 @@ struct BRPeerManagerStruct {
     uint8_t  cfTriedCount;               // when all connected filter peers are in here and
                                          // none answered, the whole set is stalled → drop one
                                          // for a fresh peer (self-heal). Reset on batch advance.
+    // CF-UNSOLICITED: every getcfheaders range sent and not yet answered (the driver's and the divergence probes';
+    // the single-height re-check has its own tag, cfCkProbeStop). A cfheaders batch is considered only as the answer
+    // to one of these. Several per peer: a peer slower than the timeout answers the request before the last.
+    BRCFHeadersAsk cfHeadersAsks[CF_HEADERS_ASK_MAX];
+    uint32_t cfHeadersAskSeq;
     // PACED-CONVOY driver B1.3 (spec Part B1 step 3): the block-header tip seen at
     // the END of the previous KeepAlive tick. The getheaders re-kick fires only
     // when the header frontier did NOT advance across a whole tick — unlike the
@@ -1774,6 +1793,7 @@ static void _BRPeerManagerCFRescanAfterGrowthLocked(BRPeerManager *manager, uint
 #endif
 static size_t _BRPeerManagerTrimCFChainLocked(BRPeerManager *manager);
 static int _BRPeerManagerReanchorAtFloorLocked(BRPeerManager *manager, int force);
+static void _cfHeadersAskForgetLocked(BRPeerManager *manager, const BRPeer *peer);
 // Defined near BRPeerManagerRequestCompactFilters; forward-declared so the Phase 2
 // buffered-drain trampolines (_cfBufEval, above BRPeerManagerKeepAlive) and
 // BRPeerManagerKeepAlive's residual re-request driver can both use it.
@@ -1813,7 +1833,7 @@ static int _cfCkTakeProbeAnswerLocked(BRPeerManager *manager, BRPeer *peer, uint
                                       UInt256 prevFilterHeader, const UInt256 *filterHashes, size_t count); // G5-QUORUM
 static void _BRPeerManagerProbeOtherFilterPeersForCFHeaders(BRPeerManager *manager, BRPeer *current,
                                                             uint8_t filterType, uint32_t startHeight,
-                                                            UInt256 stopHash);
+                                                            uint32_t stopHeight, UInt256 stopHash);
 
 // ---- PACED-CONVOY FETCH: the two window predicates -------------------------
 // (spec 2026-07-28-paced-convoy-fetch-design.md, Part A)
@@ -2541,6 +2561,9 @@ static void _peerDisconnected(void *info, int error)
     }
 #endif
     _cfServedResetClocks(manager, peer);   // OWNNODE-LIVE: requests on a closed socket are never answered
+    // CF-UNSOLICITED: nor is what it was asked. Here, not at the next connect: a new connection can be asked before its
+    // connect callback gets the lock, and that request must stand.
+    _cfHeadersAskForgetLocked(manager, peer);
 
     /* ---- DISCONNECT LEDGER: record this close before any teardown touches the peer ----
      * peer is BRPeerFree'd at the bottom of this function, so everything must be read here.
@@ -5979,6 +6002,55 @@ static void _BRPeerManagerDropStalledFilterPeer(BRPeerManager *manager)
 // from the gate condition), and the CONTINUITY PROBE sends via
 // _BRPeerManagerProbeOtherFilterPeersForCFHeaders -> BRPeerSendGetCFHeaders
 // directly, never through here.
+
+// CF-UNSOLICITED. Remember that `peer` is asked for the filter headers [start .. stop]. Caller holds manager->lock.
+static void _cfHeadersAskNoteLocked(BRPeerManager *manager, const BRPeer *peer, uint8_t filterType, uint32_t start,
+                                    uint32_t stop, UInt256 stopHash)
+{
+    size_t k = 0;
+    for (size_t i = 1; i < CF_HEADERS_ASK_MAX && manager->cfHeadersAsks[k].seq != 0; i++) {
+        if (manager->cfHeadersAsks[i].seq < manager->cfHeadersAsks[k].seq) k = i;   // a free slot, else the oldest
+    }
+    manager->cfHeadersAsks[k] = (BRCFHeadersAsk) { .address = peer->address, .port = peer->port,
+        .filterType = filterType, .start = start, .stop = stop, .stopHash = stopHash, .seq = ++manager->cfHeadersAskSeq };
+}
+
+// Send getcfheaders [start .. stop] to `peer`. Every getcfheaders whose answer may extend, anchor or contradict the
+// chain goes out through here. Caller holds manager->lock.
+static void _cfHeadersAskLocked(BRPeerManager *manager, BRPeer *peer, uint8_t filterType, uint32_t start, uint32_t stop,
+                                UInt256 stopHash)
+{
+    _cfHeadersAskNoteLocked(manager, peer, filterType, start, stop, stopHash);
+    BRPeerSendGetCFHeaders(peer, filterType, start, stopHash);
+}
+
+// Forget what `peer` was asked (its connection closed), or with NULL what everyone was (the chain the questions were
+// about is gone). Caller holds manager->lock.
+static void _cfHeadersAskForgetLocked(BRPeerManager *manager, const BRPeer *peer)
+{
+    for (size_t i = 0; i < CF_HEADERS_ASK_MAX; i++) {
+        BRCFHeadersAsk *a = &manager->cfHeadersAsks[i];
+        if (! peer || (UInt128Eq(a->address, peer->address) && a->port == peer->port)) a->seq = 0;
+    }
+}
+
+// Is this cfheaders batch the whole answer to a request `peer` still owes us? If so take the request off the list, so
+// that it is answered once, and return 1 with it in `ask`. Caller holds manager->lock.
+static int _cfHeadersAskTakeLocked(BRPeerManager *manager, const BRPeer *peer, uint8_t filterType, UInt256 stopHash,
+                                   size_t count, BRCFHeadersAsk *ask)
+{
+    for (size_t i = 0; i < CF_HEADERS_ASK_MAX; i++) {
+        BRCFHeadersAsk *a = &manager->cfHeadersAsks[i];
+        if (a->seq == 0 || a->port != peer->port || ! UInt128Eq(a->address, peer->address)) continue;
+        if (a->filterType != filterType || ! UInt256Eq(a->stopHash, stopHash)) continue;
+        if (count != (size_t)(a->stop - a->start) + 1) continue;
+        *ask = *a;
+        a->seq = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static void _BRPeerManagerRequestNextCFHeaders(BRPeerManager *manager, BRPeer *peer, int isConvoyAdvance)
 {
     if (!_BRPeerManagerPeerSupportsCompactFilters(manager, peer)) return;
@@ -6064,6 +6136,7 @@ static void _BRPeerManagerRequestNextCFHeaders(BRPeerManager *manager, BRPeer *p
             manager->autoFetchCFiltersStart    = restart;
             manager->autoFetchCFiltersThrough  = restart > 0 ? restart - 1 : 0;
             _BRPeerManagerReinitCFLedgerLocked(manager, restart);   // keeps a band surfaced this tick
+            _cfHeadersAskForgetLocked(manager, NULL);
             _BRPeerManagerClearSolicitedBlocksLocked(manager); // C1: in-flight solicitations belong to the scan just replaced
 #if CF_LEDGER_DRIVE_REREQUEST
             BRCFScanLedgerClearFilterBuffer(&manager->cfLedger);
@@ -6143,7 +6216,7 @@ static void _BRPeerManagerRequestNextCFHeaders(BRPeerManager *manager, BRPeer *p
 
     peer_log(reqPeer, "cfheaders: requesting [%u..%u] (%u headers)",
              next, batchEnd, batchEnd - next + 1);
-    BRPeerSendGetCFHeaders(reqPeer, filterType, next, stopHash);
+    _cfHeadersAskLocked(manager, reqPeer, filterType, next, batchEnd, stopHash);
     _cfServedNoteSend(manager, reqPeer, CF_SERVED_HDR);   // OWNNODE-LIVE
     manager->cfHeadersRequestedThrough = batchEnd;
     manager->cfHeadersRequestTime = time(NULL);
@@ -6178,7 +6251,7 @@ static int _cfDisagreedContains(BRPeerManager *manager, const BRPeer *p)
 // skipped, so this can't storm. Assumes manager->lock is held.
 static void _BRPeerManagerProbeOtherFilterPeersForCFHeaders(BRPeerManager *manager, BRPeer *current,
                                                             uint8_t filterType, uint32_t startHeight,
-                                                            UInt256 stopHash)
+                                                            uint32_t stopHeight, UInt256 stopHash)
 {
     for (size_t i = array_count(manager->connectedPeers); i > 0; i--) {
         BRPeer *p = manager->connectedPeers[i - 1];
@@ -6190,7 +6263,7 @@ static void _BRPeerManagerProbeOtherFilterPeersForCFHeaders(BRPeerManager *manag
 
         peer_log(p, "cfheaders: probing contested batch [%u..stop %s] to confirm divergence",
                  startHeight, log_u256_hex_encode(stopHash));
-        BRPeerSendGetCFHeaders(p, filterType, startHeight, stopHash);
+        _cfHeadersAskLocked(manager, p, filterType, startHeight, stopHeight, stopHash);
     }
 }
 
@@ -6286,6 +6359,50 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
     }
 #endif
 
+#ifndef CF_UNSOLICITED_UNFIXED
+    // CF-UNSOLICITED. INVARIANT: a batch enters the filter-header chain only as the answer to a request of ours: the
+    // peer we asked (address and port), a request it has not answered yet, the whole range asked for, and a stop block
+    // that is still our main chain's at that height. That holds for a new chain's first batch and for the divergence
+    // probes too. Anything else is dropped here and touches nothing: not the chain, not the driver's request (its
+    // timeout and rotation run on), not the peer's standing, because an honest answer can arrive after we moved on.
+    BRCFHeadersAsk ask;
+    if (! _cfHeadersAskTakeLocked(manager, peer, filterType, stopHash, count, &ask)) {
+        peer_log(peer, "cfheaders: %zu header(s) ending at %s answer no request to this peer — ignoring", count,
+                 log_u256_hex_encode(stopHash));
+        _cfServedNoteAnswered(manager, peer, CF_SERVED_HDR);   // OWNNODE-LIVE: it did send headers, perhaps late
+        MGR_UNLOCK(manager);
+        return;
+    }
+    // The driver's request in flight, not one it has moved on from: when its answer is of no use, ask again at once.
+    int current = (ask.stop == manager->cfHeadersRequestedThrough && UInt128Eq(peer->address, manager->cfHeadersPeerAddr));
+#ifndef CF_REORG_REWIND_UNFIXED
+    if (! UInt256Eq(_BRPeerManagerBlockHashAtHeight(manager, ask.stop), stopHash)) {
+        // Asked before a reorg (or a rescan moved the tip): the stop block is not on our best chain now. Not evidence
+        // about the peer, and appending it would put the filter-header chain on the branch the block chain has left.
+        peer_log(peer, "cfheaders: batch ends on block %s at %u, which is not on our best chain — "
+                 "stale, ignoring", log_u256_hex_encode(stopHash), ask.stop);
+        _cfServedNoteAnswered(manager, peer, CF_SERVED_HDR);   // OWNNODE-LIVE: answered; our reorg
+        if (current) manager->cfHeadersRequestedThrough = 0;
+        MGR_UNLOCK(manager);
+        return;
+    }
+#endif
+    {
+        // The chain may have moved since we asked: another peer's answer was appended, or it was truncated.
+        uint32_t expectedStart = manager->compactFilterChain
+                                 ? BRCompactFilterChainNextHeight(manager->compactFilterChain)
+                                 : (manager->autoFetchCFiltersEnabled ? manager->autoFetchCFiltersStart : 0);
+        if (ask.start != expectedStart) {
+            peer_log(peer, "cfheaders: batch start %u != expected %u — stale/misaligned, ignoring",
+                     ask.start, expectedStart);
+            _cfServedNoteAnswered(manager, peer, CF_SERVED_HDR);   // OWNNODE-LIVE: answered; our chain moved
+            if (current) manager->cfHeadersRequestedThrough = 0;
+            MGR_UNLOCK(manager);
+            return;
+        }
+    }
+#else
+    // Reference arm for cf_header_request_kat only: the earlier shape, any peer's batch.
     // Height-alignment guard. Compute the block height this batch claims to cover
     // (stop height − count + 1) and compare it to where our chain expects the next
     // batch to begin. This rejects responses that don't line up — in particular a
@@ -6335,6 +6452,7 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
             }
         }
     }
+#endif
 
     // Lazily allocate the chain on the first batch if persistence hadn't
     // restored one yet. Anchor TOFU-style at the wallet birth height with
@@ -6494,7 +6612,8 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
         if (manager->cfDisagreedCount < CF_DISAGREED_CAP) {
             _BRPeerManagerProbeOtherFilterPeersForCFHeaders(manager, peer, filterType,
                                                             BRCompactFilterChainNextHeight(manager->compactFilterChain),
-                                                            stopHash);
+                                                            BRCompactFilterChainNextHeight(manager->compactFilterChain) +
+                                                            (uint32_t)count - 1, stopHash);
         }
 
         // Task 5 (cfcheckpt-active-rejection) — quorum-reliability. The old
@@ -6857,6 +6976,9 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
     // may return fewer than MAX_CFHEADERS_RESULTS); the continuation below then
     // requests the next batch instead of being blocked by a stale guard value.
     manager->cfHeadersRequestedThrough = chainTip;
+#ifndef CF_UNSOLICITED_UNFIXED
+    manager->cfHeadersPeerAddr = peer->address;   // the chain's source is who answered, not who was asked last
+#endif
     manager->cfDisagreedCount = 0;   // appended cleanly — clear the disagreement window
     manager->cfSingleDisagreeRounds = 0;   // ...and the single-peer diverged-round counter
     manager->cfLoneStallHeld = 0;          // ...and any lone-peer hold (G5-QUORUM)
@@ -7570,6 +7692,7 @@ static void _BRPeerManagerCFCheckptDisagreedLocked(BRPeerManager *manager, BRPee
     manager->autoFetchCFiltersEnabled  = 1;
     manager->autoFetchCFiltersStart    = from;
     manager->autoFetchCFiltersThrough  = from > 0 ? from - 1 : 0;
+    _cfHeadersAskForgetLocked(manager, NULL);
     _BRPeerManagerReinitCFLedgerLocked(manager, from);   // keeps a band at or below `from`; one `from` lands inside stays below it
     _BRPeerManagerClearSolicitedBlocksLocked(manager);
 #if CF_LEDGER_DRIVE_REREQUEST
@@ -10782,6 +10905,7 @@ static int _BRPeerManagerReanchorAtFloorLocked(BRPeerManager *manager, int force
     manager->autoFetchCFiltersStart    = restart;
     manager->autoFetchCFiltersThrough  = restart > 0 ? restart - 1 : 0;
     _BRPeerManagerReinitCFLedgerLocked(manager, restart);   // keeps a band surfaced earlier this tick
+    _cfHeadersAskForgetLocked(manager, NULL);
     _BRPeerManagerClearSolicitedBlocksLocked(manager); // C1: in-flight solicitations belong to the scan just replaced
 #if CF_LEDGER_DRIVE_REREQUEST
     // Explicit/defensive (Task 5 EDIT 4): stale buffered raw filter bytes from the

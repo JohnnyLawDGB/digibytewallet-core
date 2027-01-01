@@ -1811,7 +1811,7 @@ static int _BRPeerManagerReanchorAtFloorLocked(BRPeerManager *manager, int force
 static void _BRPeerManagerReanchorDisagreedLocked(BRPeerManager *manager, uint8_t hosts);
 static int _BRPeerManagerIsOnlyNode(const BRPeerManager *manager, const BRPeer *peer);
 static void _cfHeadersAskForgetLocked(BRPeerManager *manager, const BRPeer *peer);
-static void _cfRewindUnbackedLocked(BRPeerManager *manager, uint32_t window, int several);
+static void _cfRewindUnbackedLocked(BRPeerManager *manager, uint32_t window);
 // Defined near BRPeerManagerRequestCompactFilters; forward-declared so the Phase 2
 // buffered-drain trampolines (_cfBufEval, above BRPeerManagerKeepAlive) and
 // BRPeerManagerKeepAlive's residual re-request driver can both use it.
@@ -6787,6 +6787,11 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
         // resets and the quorum path decides.
         if (_BRPeerManagerConnectedFilterPeerCount(manager) <= 1) {
             if (manager->cfSingleDisagreeRounds < UINT8_MAX) manager->cfSingleDisagreeRounds++;
+            uint8_t corroborating = 0;   // most distinct hosts behind one claimed prevFilterHeader
+            for (uint8_t i = 0; i < manager->cfDisagreedCount; i++) {
+                uint8_t hosts = _cfDisagreedHosts(manager, manager->cfDisagreedPrev[i]);
+                if (hosts > corroborating) corroborating = hosts;
+            }
 #ifndef CF_LONE_PEER_REANCHOR_UNFIXED
             // G5-QUORUM: no lone-peer re-anchor above the top compiled checkpoint
             // (mainnet; testnet has no table and keeps the hatch). Exempt: the user's
@@ -6812,11 +6817,6 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
             if (aboveTable && ! ownNodeOnly &&
                 manager->cfSingleDisagreeRounds >= CF_SINGLE_PEER_REANCHOR_ROUNDS &&
                 manager->cfReanchorCount < CF_CONTINUITY_REANCHOR_MAX) {
-                uint8_t corroborating = 0;   // most distinct hosts behind one claimed prevFilterHeader
-                for (uint8_t i = 0; i < manager->cfDisagreedCount; i++) {
-                    uint8_t hosts = _cfDisagreedHosts(manager, manager->cfDisagreedPrev[i]);
-                    if (hosts > corroborating) corroborating = hosts;
-                }
                 if (corroborating < CF_CONTINUITY_REANCHOR_K) {
                     loneRefused = 1;
                     if (manager->cfLoneStallCount < UINT32_MAX) manager->cfLoneStallCount++;
@@ -6887,7 +6887,7 @@ static void _peerRelayedCFHeaders(void *info, uint8_t filterType, UInt256 stopHa
                          "forcing re-anchor (attempt %u/%u)",
                          manager->cfSingleDisagreeRounds,
                          manager->cfReanchorCount, CF_CONTINUITY_REANCHOR_MAX);
-                _BRPeerManagerReanchorDisagreedLocked(manager, _cfDisagreedHosts(manager, prevFilterHeader));
+                _BRPeerManagerReanchorDisagreedLocked(manager, corroborating);   // the claim the gate above went by
                 MGR_UNLOCK(manager);
                 return;
             }
@@ -7739,7 +7739,7 @@ static void _BRPeerManagerCFCheckptDisagreedLocked(BRPeerManager *manager, BRPee
     // CF-WINDOW-RESCAN: h - 999 holds only if someone compared h - 1000. A re-check asks for one height, the newest
     // 1000-multiple, and a batch can cross two, so the disagreement may begin lower: go back to the first height that
     // no pin and no second host stood behind. [h - 999 ..] itself is always scanned again: several hosts dispute it.
-    _cfRewindUnbackedLocked(manager, from, 1);
+    _cfRewindUnbackedLocked(manager, from);
 #endif
 #ifndef CF_REBUILD_FRONTIER_UNFIXED
     // CF-LEDGER-GAPS (c): scannedThrough never advances over a height that was never requested and
@@ -11025,8 +11025,8 @@ static int _BRPeerManagerReanchorAtFloorLocked(BRPeerManager *manager, int force
 // ledger, before any new chain can be stored.
 //   window   what the caller always has scanned again, from here up (UINT32_MAX: nothing): the stretch that several
 //            hosts dispute. Never subject to the bound, so no earlier rebuild can make this one find less.
-//   several  whether more than one host is behind the rebuild. If not, the scan never goes back below the resident
-//            blocks: what is there could only be surfaced as a gap, and one host's word does not undo a scan.
+// The scan never goes back below the resident blocks, however many hosts ask: a height there cannot be scanned again,
+// so it could only become a surfaced gap, and peers must not be able to turn scanned history into one.
 //
 // BOUND, on the part below `window`. Peers that can force rebuilds must not make the wallet scan its history for ever.
 // A run of rebuilds may go back there CF_RESCAN_MAX times; a new run starts only above everything the last one sent
@@ -11035,7 +11035,7 @@ static int _BRPeerManagerReanchorAtFloorLocked(BRPeerManager *manager, int force
 // than CF_RESCAN_MAX times.
 //
 // Caller holds manager->lock and replaces the chain.
-static void _cfRewindUnbackedLocked(BRPeerManager *manager, uint32_t window, int several)
+static void _cfRewindUnbackedLocked(BRPeerManager *manager, uint32_t window)
 {
     uint32_t from = _cfUnbackedFromLocked(manager), floor = _BRPeerManagerBlockFloor(manager);
     uint32_t scanned = BRCFScanLedgerScannedThrough(&manager->cfLedger);
@@ -11044,10 +11044,11 @@ static void _cfRewindUnbackedLocked(BRPeerManager *manager, uint32_t window, int
         manager->cfRescanSettled = manager->cfRescanHigh;
         manager->cfRescanHigh = manager->cfRescanCount = 0;
     }
-    if (! several && from < floor) {
-        _peer_log("cf-rescan: one host is behind this rebuild — heights [%u..%u], no longer resident, stay as scanned\n",
-                  from, floor - 1);
-        from = floor;
+    if (from < floor || window < floor) {
+        _peer_log("cf-rescan: heights [%u..%u] are no longer resident and stay as scanned\n",
+                  from < window ? from : window, floor - 1);
+        if (from < floor) from = floor;
+        if (window < floor) window = floor;
     }
 #ifndef CF_RESCAN_BOUND_UNFIXED
     if (from <= manager->cfRescanSettled) from = manager->cfRescanSettled + 1;
@@ -11086,8 +11087,9 @@ static void _BRPeerManagerReanchorDisagreedLocked(BRPeerManager *manager, uint8_
         if (next > CF_REBUILD_WINDOW && window < next - CF_REBUILD_WINDOW) window = next - CF_REBUILD_WINDOW;
         if (window < BRCFScanLedgerStartHeight(&manager->cfLedger)) window = BRCFScanLedgerStartHeight(&manager->cfLedger);
     }
-    _cfRewindUnbackedLocked(manager, window, hosts >= CF_CONTINUITY_REANCHOR_K);
-    // A scan that now resumes below the resident blocks is surfaced by the first call, which then replaces nothing.
+    _cfRewindUnbackedLocked(manager, window);
+    // A scan whose frontier was already below the resident blocks is surfaced by the first call, which then replaces
+    // nothing.
     if (! _BRPeerManagerReanchorAtFloorLocked(manager, 1)) _BRPeerManagerReanchorAtFloorLocked(manager, 1);
 #else
     (void)hosts;

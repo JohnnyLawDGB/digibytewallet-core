@@ -339,8 +339,8 @@ Remarks:
    comparison). Below that, CF_RESCAN_MAX rebuilds may send the scan back over heights it
    already covered before a pin or a second host stands behind the result
    (_cfRewindUnbackedLocked). Only heights whose block is still resident can be scanned
-   again; the pruner keeps more than SAVE_BLOCK_COUNT blocks. When several hosts are behind
-   the rebuild the part below that is surfaced as a gap; on one host's word it is left. */
+   again; the pruner keeps more than SAVE_BLOCK_COUNT blocks. The part below that stays as
+   scanned: peers must not be able to turn scanned history into a surfaced gap. */
 #define CF_REBUILD_WINDOW 1000u
 #define CF_RESCAN_MAX 3
 

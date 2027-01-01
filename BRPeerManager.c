@@ -4437,6 +4437,38 @@ static int _BRPeerManagerShouldReanchorForOrphanLocked(BRPeerManager *manager, B
 #endif
 }
 
+// CATCHUP-KILLED-RESCAN. The top of the block window to save when the chain tip is `block`.
+//
+// A cold start resumes only if the saved window reaches down to the lowest height the filter scan
+// still needs (BRCFRestorePreflight); otherwise it deletes the window, the filter headers and the
+// scan ledger and scans again from the wallet's birth, and a mid-session recreate reports the
+// heights between as abandoned. The convoy keeps the header tip within CF_CONVOY_WINDOW +
+// MAX_HEADERS_RESULTS of the scan, which SAVE_BLOCK_COUNT covers, but the tip-stall watchdog's
+// header re-request (BRPeerManagerRerequestHeadersFromTip) and the orphan re-anchor are
+// deliberately not held by the convoy: each answer adds up to MAX_HEADERS_RESULTS above a scan
+// that stands still, and the newest SAVE_BLOCK_COUNT headers then no longer reach the scan.
+//
+// So while the lead is longer than the window, the window is held at the scan: SAVE_BLOCK_COUNT
+// headers from CLEAR_MEM_CF_RETENTION_MARGIN under the lowest needed height, which the pruner
+// keeps resident. The headers above it are fetched again after a restart. The size does not change,
+// and neither does a save whose lead is within the window. NULL: the scan's headers are not
+// resident, so no window that serves it can be written, and the one on disk is left alone.
+// Caller holds manager->lock.
+static BRMerkleBlock *_BRPeerManagerSaveWindowTopLocked(BRPeerManager *manager, BRMerkleBlock *block)
+{
+#ifndef SAVE_WINDOW_AT_TIP_UNFIXED   // host-KAT red arm (cf_catchup_window_kat): always the newest headers
+    if (_cfConvoyScanArmed(manager) && block && block->height != BLOCK_UNKNOWN_HEIGHT) {
+        uint32_t need = BRCFScanLedgerLowestNeededHeight(&manager->cfLedger);
+        uint32_t bottom = (need > CLEAR_MEM_CF_RETENTION_MARGIN) ? need - CLEAR_MEM_CF_RETENTION_MARGIN : 0;
+
+        while (block && block->height > bottom && block->height - bottom >= SAVE_BLOCK_COUNT) {
+            block = BRSetGet(manager->blocks, &block->prevBlock);
+        }
+    }
+#endif
+    return block;
+}
+
 static BRMerkleBlock *_peerRelayedBlockOnce(void *info, BRMerkleBlock *block);
 
 // A relayed header, and then every held header it connects, one pass each. The connect step
@@ -4869,7 +4901,7 @@ static BRMerkleBlock *_peerRelayedBlockOnce(void *info, BRMerkleBlock *block)
     BRMerkleBlock **saveBlocks = saveCount ? calloc(saveCount, sizeof(*saveBlocks)) : NULL;
     if (! saveBlocks) saveCount = 0;
     
-    for (i = 0, b = block; b && i < saveCount; i++) {
+    for (i = 0, b = saveCount ? _BRPeerManagerSaveWindowTopLocked(manager, block) : NULL; b && i < saveCount; i++) {
         if (b->height != BLOCK_UNKNOWN_HEIGHT) {
             saveBlocks[i] = b;
             b = BRSetGet(manager->blocks, &b->prevBlock);

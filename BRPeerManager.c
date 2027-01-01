@@ -500,6 +500,8 @@ struct BRPeerManagerStruct {
     uint32_t cfRescanHigh;               // highest height a rebuild has sent back to be scanned again in this run
     uint32_t cfRescanSettled;            // ...and in the runs before it: never sent back again
     uint8_t  cfRescanCount;              // ...and how many rebuilds did so (CF_RESCAN_MAX)
+    uint32_t cfRestoredNext;             // the height after the filter headers restored from disk; 0: none were, or the
+                                         // ledger stored beside them is restored already
     // PACED-CONVOY driver B1.3 (spec Part B1 step 3): the block-header tip seen at
     // the END of the previous KeepAlive tick. The getheaders re-kick fires only
     // when the header frontier did NOT advance across a whole tick — unlike the
@@ -11403,6 +11405,7 @@ void BRPeerManagerSetCompactFilterChain(BRPeerManager *manager, BRCompactFilterC
     manager->compactFilterChain = chain;
     _cfBackCutLocked(manager, 0);   // a stored chain does not say who stood behind it
     _cfRescanResetLocked(manager);
+    manager->cfRestoredNext = (chain && BRCompactFilterChainCount(chain) > 0) ? BRCompactFilterChainNextHeight(chain) : 0;
     MGR_UNLOCK(manager);
 }
 
@@ -11467,17 +11470,24 @@ int BRPeerManagerCFLedgerRestore(BRPeerManager *manager, const uint8_t *buf, siz
     int ok = BRCFScanLedgerParse(&manager->cfLedger, buf, buflen);
     manager->cfBackfillQuietBelow = 0;   // a different scan state; see _BRPeerManagerReinitCFLedgerLocked
 #ifndef CF_RESTORE_ABOVE_CHAIN_UNFIXED
-    // CF-WINDOW-RESCAN. INVARIANT: a restored ledger claims no height above the restored filter-header chain. The two
+    // CF-WINDOW-RESCAN. INVARIANT: a restored ledger claims no height above the filter headers stored beside it. The two
     // are stored one after the other, ledger first, so a kill in between leaves heights judged on headers that were
     // never stored: whoever serves those headers now, they have to be judged again. Normally nothing lies there.
-    if (ok && manager->compactFilterChain && BRCompactFilterChainCount(manager->compactFilterChain) > 0) {
-        uint32_t next = BRCompactFilterChainNextHeight(manager->compactFilterChain), floor = _cfRescanFloorLocked(manager);
+    // Measured against the chain as it was restored, not as it is: an answer may have come in since. A manager that was
+    // given no stored chain (an in-process recreate) has nothing to measure by, and its new chain says nothing about
+    // the ledger.
+    if (ok && manager->cfRestoredNext > 0) {
+        uint32_t next = manager->cfRestoredNext, floor = _cfRescanFloorLocked(manager);
         if (next < floor) next = floor;
-        if (next > 0 && manager->cfLedger.requestedThrough >= next) {
+        if (manager->cfLedger.requestedThrough >= next) {
             _peer_log("cf-rescan: the stored ledger runs to %u, the stored filter headers to %u — scanning from %u\n",
-                      manager->cfLedger.requestedThrough, BRCompactFilterChainNextHeight(manager->compactFilterChain) - 1, next);
+                      manager->cfLedger.requestedThrough, manager->cfRestoredNext - 1, next);
             BRCFScanLedgerRewindTo(&manager->cfLedger, next);
+            // A surfaced mark above `next` also covers heights that had been scanned and now are not. All of them are
+            // resident, so they are scanned rather than left under the mark.
+            if (manager->cfLedger.abandonedBelow > next) manager->cfLedger.abandonedBelow = next;
         }
+        manager->cfRestoredNext = 0;
     }
 #endif
     // C1: the restored ledger is a different scan state than whatever this manager had in

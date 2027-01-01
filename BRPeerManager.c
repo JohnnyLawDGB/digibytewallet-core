@@ -4908,6 +4908,12 @@ static BRMerkleBlock *_peerRelayedBlockOnce(void *info, BRMerkleBlock *block)
         }
     }
 
+#ifndef SAVE_WINDOW_PRUNED_UNFIXED   // host-KAT red arm (cf_catchup_window_kat)
+    // A held window that does not reach the scan (its headers are pruned: a lead past CF_RETENTION_SPAN_MAX)
+    // serves no start, so it never replaces the one on disk, which may still reach it.
+    if (i > 0 && saveBlocks[0] != block && _cfConvoyScanArmed(manager) &&
+        saveBlocks[i - 1]->height > BRCFScanLedgerLowestNeededHeight(&manager->cfLedger)) i = 0;
+#endif
 
     // G5-QUORUM: the highest block this peer has relayed bounds its next cfcheckpt re-check stop.
     if (block && block->height != BLOCK_UNKNOWN_HEIGHT) _cfCkNotePeerHeightLocked(manager, peer, block->height);

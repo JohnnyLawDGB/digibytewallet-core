@@ -56,8 +56,9 @@ extern "C" {
 
 // Seconds a claim lasts when its transaction is never published.
 #define BR_COIN_RESERVATION_TTL_S 60.0
-// Outpoints held at once; a claim that would not fit is refused (the send is not signed).
-#define BR_COIN_RESERVATION_MAX 512
+// Outpoints held at once; a claim that would not fit is refused (the send is not signed). Room for three of the largest
+// sweep transactions (624 coins, BRLegacySweepPlan.h).
+#define BR_COIN_RESERVATION_MAX 2048
 
 // Claims inputs[0..inCount) for owner at time now (seconds on the caller's one monotonic, non-decreasing clock; see THE
 // CLOCK above). 1: granted (a claim the owner already holds is renewed); 0: refused -- one of them is held by another

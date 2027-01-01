@@ -14,11 +14,12 @@
 //  is not signed at all, and the transfer is refused.
 //
 //  BRDigiDollarFeeInputKeys writes keys[i] for each fee input, derived from paths[i]
-//  (BRBIP32PrivKeyArrayPath over prefix, chain, index). Returns 1 when every key was derived; 0 when
+//  (BRRecoveryInputKey over prefix, chain, index: BRBIP32PrivKeyArrayPath, or the phrase key of BRPhraseKey.h
+//  where the path names it and seed is a 96-byte recovery secret). Returns 1 when every key was derived; 0 when
 //  keys, paths or seed is NULL, or a path cannot be used (no HMAC key, or a prefix longer than
 //  BR_DIGIDOLLAR_FEE_PATH_MAX) -- then no key is to be used: keys before the refused path have been
 //  written, and the caller wipes all of them, as it does after signing. A count of 0 answers 1. seedLen
-//  is passed to BRBIP32PrivKeyArrayPath as given; the caller bounds it (a BIP39 seed is 64 bytes).
+//  is a BIP39 seed's (1 to 64) or a recovery secret's (96); any other length is refused.
 //
 //  Header-only, static inline; no I/O, no clock, no locking, no allocation.
 //
@@ -32,6 +33,7 @@
 
 #include "BRKey.h"             // BRKey
 #include "BRBIP32Sequence.h"   // BRBIP32PrivKeyArrayPath
+#include "BRPhraseKey.h"       // BRRecoveryInputKey
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -72,7 +74,7 @@ static inline int BRDigiDollarFeeInputKeys(BRKey *keys, const BRDigiDollarFeeInp
         memcpy(full, d->prefix, d->prefixLen * sizeof(uint32_t));
         full[d->prefixLen] = paths[i].chain;
         full[d->prefixLen + 1] = paths[i].index;
-        BRBIP32PrivKeyArrayPath(&keys[i], seed, seedLen, d->hmacKey, full, d->prefixLen + 2);
+        if (! BRRecoveryInputKey(&keys[i], seed, seedLen, d->hmacKey, full, d->prefixLen + 2)) return 0;
     }
     return 1;
 }

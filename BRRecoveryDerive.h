@@ -27,7 +27,7 @@
 //  keeps its position either way: an empty slot never shifts a later address onto another child key.
 //  BRRecoveryDerivedSlot reads a slot back with its (chain, index).
 //  Returns 1, having written gapExternal + gapInternal slots. Returns 0 and writes nothing when: out,
-//  seed or hmacKey is NULL; path is NULL with pathLen > 0; seedLen is 0 or above 64; a gap is
+//  seed or hmacKey is NULL; path is NULL with pathLen > 0; seedLen is 0 or above 64 (and not 96); a gap is
 //  negative; addressFormat is not 0..3; or outSlots < gapExternal + gapInternal. Two gaps of 0 is
 //  success with nothing written. Also refused: gapExternal + gapInternal slots that would not fit in
 //  SIZE_MAX bytes (a 32-bit build).
@@ -35,6 +35,14 @@
 //  NETWORK. Results depend on BRNetworkIsTestnet() at the call: P2PKH's version byte and the bech32 prefix
 //  (P2WPKH, P2TR) follow it; P2SH-P2WPKH always uses DIGIBYTE_SCRIPT_ADDRESS, as the bridge does. Every
 //  vector in vectors/recovery-derivation/ is mainnet.
+//
+//  PHRASE KEY (KOMODO-PHRASE, BRPhraseKey.h). BRRecoverySecretFromPhrase(secret, phrase, phraseLen, passphrase,
+//  passphraseLen) writes the recovery secret and returns its length: 96 (the BIP39 seed, then the phrase key) without
+//  a passphrase; 64 (the seed alone) with one, because the phrase key takes no passphrase and looking it up beside a
+//  passphrase wallet would show the two belong together; 0 on a refusal (either part's), the buffer then zeroed.
+//  BRRecoveryDeriveAddresses takes such a secret as its seed. With hmacKey BR_DERIVATION_HMAC_PHRASE it needs all 96
+//  bytes, an empty path and format P2PKH or P2WPKH, refuses anything else, and answers the one address in slot 0
+//  (receive, index 0) with every other slot empty. With any other hmacKey it reads the seed part alone.
 //
 //  Seed material (the copy of the phrase and passphrase, the master public key) is zeroed before
 //  return. The caller owns every buffer, and zeroes its own seed. No I/O, no locking, no allocation.
@@ -51,6 +59,7 @@
 #define BRRecoveryDerive_h
 
 #include "BRDerivationProfiles.h"
+#include "BRPhraseKey.h"
 #include "BRBIP32Sequence.h"
 #include "BRBIP39Mnemonic.h"
 #include "BRKey.h"
@@ -166,6 +175,21 @@ static inline int BRRecoveryMnemonicToSeed(uint8_t seed[BR_RECOVERY_SEED_LEN],
     return 1;
 }
 
+static inline size_t BRRecoverySecretFromPhrase(uint8_t secret[BR_RECOVERY_SECRET_LEN], const void *phrase,
+                                                size_t phraseLen, const void *passphrase, size_t passphraseLen)
+{
+    if (! secret) return 0;
+    mem_clean(secret, BR_RECOVERY_SECRET_LEN);
+    if (! passphrase) passphraseLen = 0;
+    if (! BRRecoveryMnemonicToSeed(secret, phrase, phraseLen, passphrase, passphraseLen)) return 0;
+    if (passphraseLen > 0) return BR_RECOVERY_SEED_LEN;
+    if (! BRPhraseKeyFromPhrase(secret + BR_RECOVERY_SECRET_SEED, phrase, phraseLen)) {
+        mem_clean(secret, BR_RECOVERY_SECRET_LEN);
+        return 0;
+    }
+    return BR_RECOVERY_SECRET_LEN;
+}
+
 static inline int BRRecoveryDeriveAddresses(char *out, size_t outSlots,
                                             const void *seed, size_t seedLen,
                                             const char *hmacKey, const uint32_t *path, size_t pathLen,
@@ -178,7 +202,7 @@ static inline int BRRecoveryDeriveAddresses(char *out, size_t outSlots,
     uint32_t chain;
 
     if (! out || ! seed || ! hmacKey || (! path && pathLen > 0)) return 0;
-    if (seedLen == 0 || seedLen > BR_RECOVERY_SEED_LEN) return 0;
+    if (! BRRecoverySecretLenOk(seedLen)) return 0;
     if (gapExternal < 0 || gapInternal < 0) return 0;
     if (addressFormat < 0 || addressFormat >= BR_DERIVATION_FORMAT_COUNT) return 0;
     total = (size_t)gapExternal + (size_t)gapInternal;   // no wrap: two int32_t maxima fit in a 32-bit size_t
@@ -186,6 +210,20 @@ static inline int BRRecoveryDeriveAddresses(char *out, size_t outSlots,
     // them all (a 32-bit build reaches this with gaps in the tens of millions).
     if (total > SIZE_MAX / BR_RECOVERY_ADDRESS_SLOT) return 0;
     if (outSlots < total) return 0;
+    if (BRDerivationIsPhraseKey(hmacKey)) {
+        static const uint32_t only[2] = { 0, 0 };
+
+        if (pathLen != 0 || seedLen != BR_RECOVERY_SECRET_LEN) return 0;
+        if (addressFormat != BR_DERIVATION_FORMAT_P2PKH && addressFormat != BR_DERIVATION_FORMAT_P2WPKH) return 0;
+        for (slot = 0; slot < total; slot++) out[slot * BR_RECOVERY_ADDRESS_SLOT] = '\0';
+        if (gapExternal > 0) {
+            if (BRRecoveryInputKey(&child, seed, seedLen, hmacKey, only, 2))
+                BRRecoveryAddressForKey(&child, addressFormat, out, BR_RECOVERY_ADDRESS_SLOT);
+            BRKeyClean(&child);
+        }
+        return 1;
+    }
+    seedLen = BRRecoverySecretSeedLen(seedLen);
     if (total == 0) return 1;
 
     mpk = BRBIP32MasterPubKeyPath(seed, seedLen, hmacKey, path, pathLen);

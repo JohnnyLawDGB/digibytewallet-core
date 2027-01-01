@@ -48,6 +48,11 @@
 //    spendable (immature coinbase aside). "Owned" is "derived" -- the derived prefix of one
 //    BRWalletCopyAllAddrs snapshot -- because the wallet credits only derived addresses.
 //
+//  SPENT BY THIS WALLET (BRWalletSpentOutpoints). Per line, whether a transaction the wallet holds spends the
+//  outpoint (BRWalletOutpointSpent), whoever's coin it is: 1, 0, or UNREADABLE. This is the question for a coin of
+//  ANOTHER wallet that a sweep from here spends. BRWalletClassifyOutpoints does not answer it: the wallet does not
+//  hold the transaction such a coin came from, so its code is NOT_HELD before the spent test is reached.
+//
 //  NOT LISTED (BRWalletSpendableNotListed). How many of the wallet's spendable outputs (BRWalletUTXOs)
 //  no readable line names, and their total value (each output's amount from the wallet's copy of its
 //  transaction; an output whose transaction the wallet no longer holds is counted with no value).
@@ -254,6 +259,21 @@ static inline int BRWalletClassifyOutpoints(BRWallet *wallet, const char *const 
         codes[k] = _BROutpointCodeOf(wallet, lines[k], addrs, nDerived, utxos, nUtxo, dds, nDd);
 
     free(addrs); free(utxos); free(dds);
+    return 1;
+}
+
+// Writes 1 (a transaction the wallet holds spends it), 0 (none does) or BR_OUTPOINT_UNREADABLE per line to
+// spent[0..count). See SPENT BY THIS WALLET and RETURNS. No allocation.
+static inline int BRWalletSpentOutpoints(BRWallet *wallet, const char *const lines[], size_t count, int32_t spent[])
+{
+    if (! wallet || (count > 0 && (! lines || ! spent))) return 0;
+    for (size_t k = 0; k < count; k++) {
+        UInt256 hash;
+        uint32_t n;
+
+        spent[k] = BROutpointLineParse(lines[k], &hash, &n) ? BRWalletOutpointSpent(wallet, hash, n)
+                                                            : BR_OUTPOINT_UNREADABLE;
+    }
     return 1;
 }
 

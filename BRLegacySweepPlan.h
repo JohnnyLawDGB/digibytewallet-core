@@ -17,9 +17,10 @@
 //    3. A later transaction whose fee would be refused (5% of its coins or more) gives its smallest coin to
 //       transaction 0 for one that makes it acceptable: the smallest such coin there, never the largest of all, and
 //       only when transaction 0 stays acceptable. So a tail of small coins is moved at the price of one coin going
-//       later than its size says.
-//    4. A transaction that is still refused gives up its smallest coins until it is accepted. What follows is smaller still and is left. The fee is linear in the number of coins and the
-//       coins are sorted, so this keeps as many as can be kept.
+//       later than its size says. Nothing is exchanged for a transaction that this does not make acceptable.
+//    4. A transaction that is still refused gives up its smallest coins, one by one, until it is accepted, and is then
+//       the last one. What it gave up, and everything after it, is left: those coins are smaller still.
+//  So no coin that is left is larger than a coin that is moved.
 //  Coins of one transaction keep their list order; only the choice of transaction depends on the amount.
 //  NOT DECIDED HERE. A rate outside BRLegacySweepFee.h's range, an amount of 0 or above MAX_MONEY, or a total above
 //  it: everything is put in transaction 0 with fee 0, for the signer to refuse by name.
@@ -116,30 +117,28 @@ static inline uint64_t _BRLegacySweepPlanTotal(const uint64_t *amounts, const si
     return total;
 }
 
-// Rule 3, over the sorted coins v[0, n): transaction t takes v[t * max, ...).
-static inline void _BRLegacySweepPlanExchange(const uint64_t *amounts, size_t *v, size_t n, size_t max, uint64_t feePerKb)
+// Rule 3 for the transaction of the sorted coins v[at, at + take), at >= max: exchanges its smallest coin for one of
+// transaction 0, v[0, max), and returns 1; or changes nothing and returns 0.
+static inline int _BRLegacySweepPlanExchange(const uint64_t *amounts, size_t *v, size_t at, size_t take, size_t max,
+                                             uint64_t feePerKb)
 {
-    uint64_t first = (n > max) ? _BRLegacySweepPlanTotal(amounts, v, max) : 0;
+    const size_t small = at + take - 1;
+    const uint64_t first = _BRLegacySweepPlanTotal(amounts, v, max), least = amounts[v[small]];
+    const uint64_t total = _BRLegacySweepPlanTotal(amounts, &v[at], take);
 
-    for (size_t at = max; at < n; at += max) {
-        const size_t take = (n - at < max) ? n - at : max, small = at + take - 1;
-        const uint64_t total = _BRLegacySweepPlanTotal(amounts, &v[at], take), least = amounts[v[small]];
+    for (size_t d = max; d-- > 1; ) {
+        const uint64_t given = amounts[v[d]];
+        size_t coin;
 
-        if (_BRLegacySweepPlanSigns(total, take, feePerKb)) continue;
-        for (size_t d = max; d-- > 1; ) {
-            const uint64_t given = amounts[v[d]];
-
-            if (given <= least || ! _BRLegacySweepPlanSigns(total - least + given, take, feePerKb)) continue;
-            if (_BRLegacySweepPlanSigns(first - given + least, max, feePerKb)) {
-                size_t coin = v[d];
-
-                v[d] = v[small];
-                v[small] = coin;
-                first = first - given + least;
-            }
-            break;   // a larger one would leave transaction 0 with less still
-        }
+        if (given <= least || ! _BRLegacySweepPlanSigns(total - least + given, take, feePerKb)) continue;
+        // a larger one would leave transaction 0 with less still
+        if (! _BRLegacySweepPlanSigns(first - given + least, max, feePerKb)) return 0;
+        coin = v[d];
+        v[d] = v[small];
+        v[small] = coin;
+        return 1;
     }
+    return 0;
 }
 
 static inline size_t BRLegacySweepPlan(const uint64_t amounts[], size_t count, uint64_t feePerKb, int32_t txOf[],
@@ -147,8 +146,8 @@ static inline size_t BRLegacySweepPlan(const uint64_t amounts[], size_t count, u
 {
     const size_t max = BRLegacySweepPlanMaxInputs(feePerKb);
     uint64_t total = 0, fee = 0;
-    size_t i, n = 0, at = 0, txs = 0;
-    int decidable = (max > 0), asEver;
+    size_t i, n = 0, at, txs = 0;
+    int decidable = (max > 0), exchanged = 0, asEver;
 
     if (txOf) for (i = 0; i < count; i++) txOf[i] = BR_LEGACY_SWEEP_PLAN_LEFT;
     if (! amounts || ! txOf || ! fees || ! work || count == 0) return 0;
@@ -185,14 +184,17 @@ static inline size_t BRLegacySweepPlan(const uint64_t amounts[], size_t count, u
         _BRLegacySweepPlanSift(amounts, work, 0, i);
     }
 
-#if ! (LEGACY_SWEEP_PLAN_UNFIXED & 32)
-    _BRLegacySweepPlanExchange(amounts, work, n, max, feePerKb);
-#endif
-
-    while (at < n) {
+    for (at = 0; at < n; at += max) {
         size_t take = (n - at < max) ? n - at : max, full = take;
 
         total = _BRLegacySweepPlanTotal(amounts, &work[at], take);
+#if ! (LEGACY_SWEEP_PLAN_UNFIXED & 32)
+        if (at > 0 && ! _BRLegacySweepPlanSigns(total, take, feePerKb) &&
+            _BRLegacySweepPlanExchange(amounts, work, at, take, max, feePerKb)) {
+            total = _BRLegacySweepPlanTotal(amounts, &work[at], take);
+            exchanged = 1;
+        }
+#endif
 #if LEGACY_SWEEP_PLAN_UNFIXED & 8
         (void)BRLegacySweepFeeCheck(total, take, feePerKb, NULL, &fee);
 #else
@@ -202,9 +204,10 @@ static inline size_t BRLegacySweepPlan(const uint64_t amounts[], size_t count, u
         if (take == 0) break;
         for (i = 0; i < take; i++) txOf[work[at + i]] = (int32_t)txs;
         fees[txs++] = fee;
-        if (take < full) break;   // what is left is smaller still
-        at += take;
+        if (take < full) break;   // rule 4: this is the last one
     }
+    // An exchange changed which coins transaction 0 holds, not how many, so its fee stands.
+    if (exchanged) for (i = 0; i < max; i++) txOf[work[i]] = 0;
     return txs;
 }
 

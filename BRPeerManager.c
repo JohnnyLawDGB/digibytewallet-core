@@ -11019,14 +11019,23 @@ static int _BRPeerManagerReanchorAtFloorLocked(BRPeerManager *manager, int force
     return 1;
 }
 
+// The lowest height a rebuild may have scanned again: its block is resident, and it lies inside the block window as it
+// is or will be stored (CF_RESCAN_DEPTH_MAX). 0 when there are no blocks. Caller holds manager->lock.
+static uint32_t _cfRescanFloorLocked(BRPeerManager *manager)
+{
+    uint32_t floor = _BRPeerManagerBlockFloor(manager), tip = manager->lastBlock ? manager->lastBlock->height : 0;
+    if (floor > 0 && tip > CF_RESCAN_DEPTH_MAX && floor < tip - CF_RESCAN_DEPTH_MAX) floor = tip - CF_RESCAN_DEPTH_MAX;
+    return floor;
+}
+
 // CF-WINDOW-RESCAN. INVARIANT: when the filter-header chain is replaced because peers disagree with it, every height
 // scanned on the replaced headers that neither a compiled pin nor a second host stood behind is scanned again: its
 // filter was checked against a header only the replaced chain's source gave us. Moves the scan back and stores the
 // ledger, before any new chain can be stored.
 //   window   what the caller always has scanned again, from here up (UINT32_MAX: nothing): the stretch that several
 //            hosts dispute. Never subject to the bound, so no earlier rebuild can make this one find less.
-// The scan never goes back below the resident blocks, however many hosts ask: a height there cannot be scanned again,
-// so it could only become a surfaced gap, and peers must not be able to turn scanned history into one.
+// The scan never goes back below _cfRescanFloorLocked, however many hosts ask: a height whose block is gone could only
+// become a surfaced gap, and one below the stored block window would make the next start rebuild from birth.
 //
 // BOUND, on the part below `window`. Peers that can force rebuilds must not make the wallet scan its history for ever.
 // A run of rebuilds may go back there CF_RESCAN_MAX times; a new run starts only above everything the last one sent
@@ -11037,7 +11046,7 @@ static int _BRPeerManagerReanchorAtFloorLocked(BRPeerManager *manager, int force
 // Caller holds manager->lock and replaces the chain.
 static void _cfRewindUnbackedLocked(BRPeerManager *manager, uint32_t window)
 {
-    uint32_t from = _cfUnbackedFromLocked(manager), floor = _BRPeerManagerBlockFloor(manager);
+    uint32_t from = _cfUnbackedFromLocked(manager), floor = _cfRescanFloorLocked(manager);
     uint32_t scanned = BRCFScanLedgerScannedThrough(&manager->cfLedger);
     if (from == 0 || floor == 0) return;
     if (manager->cfRescanHigh > 0 && from > manager->cfRescanHigh) {
@@ -11045,7 +11054,7 @@ static void _cfRewindUnbackedLocked(BRPeerManager *manager, uint32_t window)
         manager->cfRescanHigh = manager->cfRescanCount = 0;
     }
     if (from < floor || window < floor) {
-        _peer_log("cf-rescan: heights [%u..%u] are no longer resident and stay as scanned\n",
+        _peer_log("cf-rescan: heights [%u..%u] are too deep to scan again and stay as scanned\n",
                   from < window ? from : window, floor - 1);
         if (from < floor) from = floor;
         if (window < floor) window = floor;
@@ -11096,6 +11105,19 @@ static void _BRPeerManagerReanchorDisagreedLocked(BRPeerManager *manager, uint8_
     _BRPeerManagerReanchorAtFloorLocked(manager, 1);
 #endif
 }
+
+#ifdef WALLET_DEBUG_HOOKS
+void BRPeerManagerDebugReplaceFilterChain(BRPeerManager *manager, uint8_t hosts)
+{
+    assert(manager != NULL);
+    MGR_LOCK(manager);
+    uint32_t before = BRCFScanLedgerLowestNeededHeight(&manager->cfLedger);
+    if (manager->compactFilterChain) _BRPeerManagerReanchorDisagreedLocked(manager, hosts);
+    _peer_log("cf-debug: filter-header chain replaced as if by %u host(s): the scan resumed at %u, now at %u\n",
+              (unsigned)hosts, before, BRCFScanLedgerLowestNeededHeight(&manager->cfLedger));
+    MGR_UNLOCK(manager);
+}
+#endif
 
 // Forget the rescan bound's record: the scan it describes is replaced. Caller holds manager->lock.
 static void _cfRescanResetLocked(BRPeerManager *manager)
@@ -11444,6 +11466,20 @@ int BRPeerManagerCFLedgerRestore(BRPeerManager *manager, const uint8_t *buf, siz
     MGR_LOCK(manager);
     int ok = BRCFScanLedgerParse(&manager->cfLedger, buf, buflen);
     manager->cfBackfillQuietBelow = 0;   // a different scan state; see _BRPeerManagerReinitCFLedgerLocked
+#ifndef CF_RESTORE_ABOVE_CHAIN_UNFIXED
+    // CF-WINDOW-RESCAN. INVARIANT: a restored ledger claims no height above the restored filter-header chain. The two
+    // are stored one after the other, ledger first, so a kill in between leaves heights judged on headers that were
+    // never stored: whoever serves those headers now, they have to be judged again. Normally nothing lies there.
+    if (ok && manager->compactFilterChain && BRCompactFilterChainCount(manager->compactFilterChain) > 0) {
+        uint32_t next = BRCompactFilterChainNextHeight(manager->compactFilterChain), floor = _cfRescanFloorLocked(manager);
+        if (next < floor) next = floor;
+        if (next > 0 && manager->cfLedger.requestedThrough >= next) {
+            _peer_log("cf-rescan: the stored ledger runs to %u, the stored filter headers to %u — scanning from %u\n",
+                      manager->cfLedger.requestedThrough, BRCompactFilterChainNextHeight(manager->compactFilterChain) - 1, next);
+            BRCFScanLedgerRewindTo(&manager->cfLedger, next);
+        }
+    }
+#endif
     // C1: the restored ledger is a different scan state than whatever this manager had in
     // flight — a solicitation recorded against the old one must not complete a hole in it.
     _BRPeerManagerClearSolicitedBlocksLocked(manager);

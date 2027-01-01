@@ -338,11 +338,16 @@ Remarks:
    CF_REBUILD_WINDOW filter headers' heights scanned again (the step of the cfcheckpt
    comparison). Below that, CF_RESCAN_MAX rebuilds may send the scan back over heights it
    already covered before a pin or a second host stands behind the result
-   (_cfRewindUnbackedLocked). Only heights whose block is still resident can be scanned
-   again; the pruner keeps more than SAVE_BLOCK_COUNT blocks. The part below that stays as
-   scanned: peers must not be able to turn scanned history into a surfaced gap. */
+   (_cfRewindUnbackedLocked). Nothing deeper than CF_RESCAN_DEPTH_MAX below the tip is
+   scanned again, nor anything whose block is no longer resident: it stays as scanned.
+   Peers must not be able to turn scanned history into a surfaced gap, nor to move the
+   stored scan below the stored block window, which a cold start answers with a rebuild from
+   the wallet's birth (BRCFRestorePreflight.h). The window is SAVE_BLOCK_COUNT blocks and
+   may be stored up to SAVE_BLOCK_INTERVAL blocks after the ledger, so the depth is the one
+   less the other. */
 #define CF_REBUILD_WINDOW 1000u
 #define CF_RESCAN_MAX 3
+#define CF_RESCAN_DEPTH_MAX ((uint32_t)(SAVE_BLOCK_COUNT - SAVE_BLOCK_INTERVAL))
 
 /* Task 5 (cfcheckpt-active-rejection) — quorum-reliability. The old
    "CF_CONTINUITY_REANCHOR_K distinct disagreers, any complaint" trigger let
@@ -459,6 +464,8 @@ CF_STATIC_ASSERT(SAVE_BLOCK_COUNT + CLEAR_MEM_BLOCKS_RESERVE_COUNT < CLEAR_MEM_B
                "walk-down bound exceeds the resident chain, the free is skipped, and block-header "
                "pruning silently stops happening at all");
 
+CF_STATIC_ASSERT(SAVE_BLOCK_COUNT - SAVE_BLOCK_INTERVAL > CF_CONVOY_WINDOW + CF_REBUILD_WINDOW,
+               "a rebuild's disputed stretch must lie within the depth that is scanned again");
 CF_STATIC_ASSERT(SAVE_BLOCK_COUNT >= CF_CONVOY_WINDOW + MAX_HEADERS_RESULTS,
                "the saved block-header window must cover the convoy plus one full headers response, "
                "else process death can restore the scan frontier below the resident block floor");
@@ -931,6 +938,16 @@ uint32_t BRPeerManagerCFCheckptDisagreeCount(BRPeerManager *manager);
 // Re-anchor the compact-filter chain at the block floor when cfTip is stuck
 // below the downloaded chain (legacy deficit). Returns 1 if re-anchored.
 int BRPeerManagerReanchorCompactFilterChainAtFloor(BRPeerManager *manager);
+
+#ifdef WALLET_DEBUG_HOOKS
+// Debug builds only (no release build defines it): replace the filter-header chain as if `hosts` hosts disagreed with
+// it, for a device test of what a rebuild scans and stores again.
+#ifdef NDEBUG
+#error "WALLET_DEBUG_HOOKS in a release build"
+#endif
+void BRPeerManagerDebugReplaceFilterChain(BRPeerManager *manager, uint8_t hosts);
+#endif
+
 
 // Proactively re-issue a full-locator getheaders to all connected peers to un-stick
 // a frozen block-header tip (all other getheaders senders are reactive). Called by

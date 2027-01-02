@@ -289,7 +289,12 @@ Remarks:
      max header lead < W + MAX_HEADERS_RESULTS = 30,000
      max resident/persisted span adds CLEAR_MEM_CF_RETENTION_MARGIN
    SAVE_BLOCK_COUNT is therefore sized above W + MAX_HEADERS_RESULTS, keeping the
-   restored scan frontier inside the saved header run after process death. */
+   restored scan frontier inside the saved header run after process death.
+
+   That bound is the PACED lead. BRPeerManagerRerequestHeadersFromTip (the tip-stall
+   watchdog) and the orphan re-anchor are not paced, and while the scan stands still each
+   answer adds up to MAX_HEADERS_RESULTS. Past the window's reach the saved run is held at
+   the scan instead of the tip (_BRPeerManagerSaveWindowTopLocked). */
 #define CF_CONVOY_WINDOW 10000
 
 /* PACED-CONVOY driver B1.3 -- getheaders re-kick rate limit. KeepAlive restarts

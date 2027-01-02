@@ -17,13 +17,15 @@
 //                            destAddress, feePerKb, &fee), in the bridge's order:
 //    1. seed, hmacKey, inputs or destAddress NULL; prefixPath NULL with prefixLen > 0 -> BAD_ARGUMENT
 //    2. inputCount 0                                                                     -> NO_INPUTS
-//    3. seedLen 0 or above BR_LEGACY_SWEEP_SEED_MAX (64)                                 -> BAD_SEED
+//    3. seedLen 0 or above BR_LEGACY_SWEEP_SEED_MAX (64), except a 96-byte recovery secret (BRPhraseKey.h: the seed
+//       and the phrase key); or, in 5, hmacKey naming the phrase key without one, or with a path other than chain 0,
+//       index 0 and no prefix                                                            -> BAD_SEED
 //    4. the key array, the transaction or the path buffer cannot be allocated            -> NO_MEMORY
 //    5. per input, in order: a script NULL, empty, or longer than BR_LEGACY_SWEEP_SCRIPT_MAX (128, the bridge's
 //       decode buffer)                                                                   -> BAD_INPUT (fee->input)
 //       then an amount of 0, an amount above MAX_MONEY, or one that takes the running total of the amounts so far
 //       above MAX_MONEY                                                                  -> BAD_AMOUNT (fee->input)
-//       otherwise the key at prefixPath/chain/index is derived (BRBIP32PrivKeyArrayPath, HMAC key hmacKey) and
+//       otherwise the key at prefixPath/chain/index is derived (BRRecoveryInputKey, HMAC key hmacKey) and
 //       the input added (txHash, vout, amount, script; no signature or witness; TXIN_SEQUENCE). totalIn is the
 //       sum of the amounts, at most MAX_MONEY.
 //   5b. EVERY INPUT A DIFFERENT OUTPOINT (CORE-SWEEP-DISTINCT), asked of the inputs as assembled, once all of them
@@ -108,6 +110,7 @@
 #include "BRKey.h"
 #include "BRAddress.h"
 #include "BRBIP32Sequence.h"
+#include "BRPhraseKey.h"     // BRRecoveryInputKey
 #include "BRCrypto.h"
 #include "BRTransaction.h"   // MAX_MONEY
 #include "BRWallet.h"        // DEFAULT_FEE_PER_KB, MAX_FEE_PER_KB
@@ -135,6 +138,7 @@ extern "C" {
 #endif
 
 #define BR_LEGACY_SWEEP_SEED_MAX        64u    // a BIP39 seed; the bridge's SEED_BUFFER_MAX
+typedef char _BRLegacySweepSeedIsRecoverySeed[(BR_LEGACY_SWEEP_SEED_MAX == BR_RECOVERY_SECRET_SEED) ? 1 : -1];
 #define BR_LEGACY_SWEEP_SCRIPT_MAX      128u   // the bridge's scriptBytes[128]
 #define BR_LEGACY_SWEEP_DEST_SCRIPT_MAX 48u    // the bridge's destScript[48]
 #define BR_LEGACY_SWEEP_MAX_MONEY       ((uint64_t)MAX_MONEY)        // 21e9 DGB in satoshis
@@ -162,7 +166,7 @@ typedef enum {
     BR_LEGACY_SWEEP_SIGNED = 0,
     BR_LEGACY_SWEEP_BAD_ARGUMENT = 1,     // a required pointer was NULL
     BR_LEGACY_SWEEP_NO_INPUTS = 2,
-    BR_LEGACY_SWEEP_BAD_SEED = 3,         // seedLen 0 or above 64
+    BR_LEGACY_SWEEP_BAD_SEED = 3,         // seedLen 0 or above 64 and not 96, or no phrase key in it where one is named
     BR_LEGACY_SWEEP_NO_MEMORY = 4,
     BR_LEGACY_SWEEP_BAD_INPUT = 5,        // an input's script is NULL, empty or above 128 bytes
     BR_LEGACY_SWEEP_BAD_DESTINATION = 6,  // the destination has no script
@@ -251,7 +255,7 @@ static inline BRLegacySweepResult BRLegacySweepBuildAndSign(BRTransaction **txOu
         goto out;
     }
     if (inputCount == 0) { r = BR_LEGACY_SWEEP_NO_INPUTS; goto out; }
-    if (seedLen == 0 || seedLen > BR_LEGACY_SWEEP_SEED_MAX) { r = BR_LEGACY_SWEEP_BAD_SEED; goto out; }
+    if (! BRRecoverySecretLenOk(seedLen)) { r = BR_LEGACY_SWEEP_BAD_SEED; goto out; }
 
     keys = (BRKey *)calloc(inputCount, sizeof(BRKey));
     if (! keys) { r = BR_LEGACY_SWEEP_NO_MEMORY; goto out; }
@@ -286,7 +290,10 @@ static inline BRLegacySweepResult BRLegacySweepBuildAndSign(BRTransaction **txOu
 #endif
         fullPath[prefixLen] = in->chain;
         fullPath[prefixLen + 1] = in->index;
-        BRBIP32PrivKeyArrayPath(&keys[i], seed, seedLen, hmacKey, fullPath, prefixLen + 2);
+        if (! BRRecoveryInputKey(&keys[i], seed, seedLen, hmacKey, fullPath, prefixLen + 2)) {
+            r = BR_LEGACY_SWEEP_BAD_SEED;
+            goto out;
+        }
         BRTransactionAddInput(tx, in->txHash, in->vout, in->amount, in->script, in->scriptLen,
                               NULL, 0, NULL, 0, TXIN_SEQUENCE);
         f.totalIn += in->amount;
